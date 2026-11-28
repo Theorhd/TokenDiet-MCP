@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import type { InstallOptions, InstallResult, TargetAdapter, TargetStatus } from '../types.js';
 import { getMcpServerConfig } from '../utils/command.js';
 import { mergeJsonFile, removeJsonKey } from '../utils/json-merge.js';
-import { getSkillContent } from '../embedded-skill.js';
+import { getRuleContent } from '../embedded-skill.js';
 
 export class OpenCodeAdapter implements TargetAdapter {
   readonly name = 'opencode';
@@ -37,9 +37,8 @@ export class OpenCodeAdapter implements TargetAdapter {
 
     try {
       const serverConfig = getMcpServerConfig(options);
-      const skillContent = options.skillContent || getSkillContent();
+      const ruleContent = options.ruleContent || options.skillContent || getRuleContent();
 
-      // 1. Update config.json
       await mergeJsonFile(
         paths.configFile,
         (current) => ({
@@ -53,16 +52,16 @@ export class OpenCodeAdapter implements TargetAdapter {
       );
       filesUpdated.push(paths.configFile);
 
-      // 2. Write rule in ~/.config/opencode/rules/tokendiet.md
+      // Write compact RULE.md to always-loaded rules directory
       await fs.mkdir(paths.rulesDir, { recursive: true });
-      await fs.writeFile(paths.ruleFile, skillContent, 'utf-8');
+      await fs.writeFile(paths.ruleFile, ruleContent, 'utf-8');
       filesUpdated.push(paths.ruleFile);
 
       return {
         target: this.name,
         displayName: this.displayName,
         success: true,
-        message: 'Successfully installed TokenDiet MCP and rules into OpenCode',
+        message: 'Successfully installed TokenDiet MCP and compact rule into OpenCode',
         filesUpdated,
       };
     } catch (err: any) {
@@ -82,7 +81,6 @@ export class OpenCodeAdapter implements TargetAdapter {
     const filesUpdated: string[] = [];
 
     try {
-      // 1. Remove from config.json
       await removeJsonKey(paths.configFile, (current) => {
         if (current.mcpServers) {
           delete current.mcpServers.tokendiet;
@@ -90,7 +88,6 @@ export class OpenCodeAdapter implements TargetAdapter {
       });
       filesUpdated.push(paths.configFile);
 
-      // 2. Remove rule file
       try {
         await fs.rm(paths.ruleFile, { force: true });
         filesUpdated.push(paths.ruleFile);

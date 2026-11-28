@@ -11,7 +11,7 @@ if (fs.existsSync(coreWasmSrc)) {
   console.log('✓ Copied tree-sitter.wasm');
 }
 
-// Copy only supported language WASMs (reduces bundle size by ~73%)
+// Core supported language WASMs (always lazy-loaded at runtime)
 const SUPPORTED_WASMS = new Set([
   'tree-sitter-typescript.wasm',
   'tree-sitter-tsx.wasm',
@@ -23,7 +23,22 @@ const SUPPORTED_WASMS = new Set([
   'tree-sitter-c_sharp.wasm',
   'tree-sitter-ruby.wasm',
   'tree-sitter-php.wasm',
+  'tree-sitter-c.wasm',
+  'tree-sitter-dart.wasm',
+  'tree-sitter-zig.wasm',
+  'tree-sitter-scala.wasm',
 ]);
+
+if (process.env.TOKENDIET_ALL_WASMS === '1') {
+  for (const extra of [
+    'tree-sitter-cpp.wasm',
+    'tree-sitter-swift.wasm',
+    'tree-sitter-kotlin.wasm',
+    'tree-sitter-elixir.wasm',
+  ]) {
+    SUPPORTED_WASMS.add(extra);
+  }
+}
 
 const wasmsSrcDir = path.resolve(__dirname, '..', 'node_modules', 'tree-sitter-wasms', 'out');
 if (fs.existsSync(wasmsSrcDir)) {

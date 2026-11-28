@@ -1,6 +1,6 @@
 import { resolveRoot } from '../core/paths.js';
 import { getChangedSymbols } from './changed-symbols.js';
-import { getImpactAnalysis } from './impact-analysis.js';
+import { buildReverseDependencyGraph, computeImpactFromGraph } from './impact-analysis.js';
 import type { CacheManager } from '../core/cache.js';
 import type { DiffSummaryOutput } from '../types/index.js';
 
@@ -23,16 +23,35 @@ export async function getDiffSummary(
   let totalModifiedSymbols = 0;
   let totalRemovedSymbols = 0;
   const criticalChanges: DiffSummaryOutput['criticalChanges'] = [];
+  const breakingChanges: NonNullable<DiffSummaryOutput['breakingChanges']> = [];
+
+  // Build reverse dependency graph ONCE for the whole diff — O(E + M) instead of O(M * E)!
+  const filesNeedingImpact = changed.changedFiles.filter(f => f.status !== 'added' && f.status !== 'untracked');
+  const reverseGraph = filesNeedingImpact.length > 0
+    ? await buildReverseDependencyGraph(projectRoot, cache)
+    : null;
 
   for (const file of changed.changedFiles) {
     totalAddedSymbols += file.addedSymbols.length;
     totalModifiedSymbols += file.modifiedSymbols.length;
     totalRemovedSymbols += file.removedSymbols.length;
 
-    // Check impact for modified or deleted files
-    if (file.status !== 'added' && file.status !== 'untracked') {
+    if (file.symbolChanges) {
+      for (const sc of file.symbolChanges) {
+        if (sc.breaking) {
+          breakingChanges.push({
+            file: file.file,
+            symbol: sc.name,
+            before: sc.beforeSignature,
+            after: sc.afterSignature,
+          });
+        }
+      }
+    }
+
+    if (reverseGraph && file.status !== 'added' && file.status !== 'untracked') {
       try {
-        const impact = await getImpactAnalysis(projectRoot, cache, { path: file.file, maxDepth: 3 });
+        const impact = computeImpactFromGraph(file.file, reverseGraph, 3);
         if (impact.totalImpactedFiles > 0) {
           criticalChanges.push({
             file: file.file,
@@ -47,7 +66,6 @@ export async function getDiffSummary(
     }
   }
 
-  // Generate compact summary
   criticalChanges.sort((a, b) => b.impactedFiles - a.impactedFiles);
 
   const lines: string[] = [
@@ -55,6 +73,10 @@ export async function getDiffSummary(
     `Files Changed: ${changed.totalFilesChanged}`,
     `Symbols: +${totalAddedSymbols} added, ~${totalModifiedSymbols} modified, -${totalRemovedSymbols} removed`,
   ];
+
+  if (breakingChanges.length > 0) {
+    lines.push(`Breaking Changes: ${breakingChanges.length}`);
+  }
 
   if (criticalChanges.length > 0) {
     lines.push('\nTop Impacted Components:');
@@ -69,6 +91,7 @@ export async function getDiffSummary(
     totalAddedSymbols,
     totalModifiedSymbols,
     totalRemovedSymbols,
+    breakingChanges: breakingChanges.length > 0 ? breakingChanges : undefined,
     criticalChanges,
     summaryText: lines.join('\n'),
   };

@@ -1,5 +1,5 @@
-import { readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, basename } from 'node:path';
 import { readFileSafe } from './utils.js';
 
 // ─── Framework detection table ────────────────────────────────────
@@ -36,6 +36,8 @@ const SIGNATURES: FrameworkSignature[] = [
   { name: 'tsup', category: 'build', configFiles: ['tsup.config.ts'] },
   { name: 'turbopack', category: 'build', deps: ['@turbo/gen'] },
   { name: 'babel', category: 'build', configFiles: ['babel.config.js', '.babelrc'] },
+  { name: 'swift-spm', category: 'build', configFiles: ['Package.swift'] },
+  { name: 'cmake', category: 'build', configFiles: ['CMakeLists.txt'] },
 
   // Test frameworks
   { name: 'vitest', category: 'test', configFiles: ['vitest.config.ts', 'vitest.config.js'], deps: ['vitest'] },
@@ -75,23 +77,35 @@ const SIGNATURES: FrameworkSignature[] = [
   { name: 'rails', category: 'framework', configFiles: ['config/routes.rb', 'config/application.rb'] },
   { name: 'sinatra', category: 'framework', deps: ['sinatra'] },
 
-  // Java
-  { name: 'spring-boot', category: 'framework', filePatterns: ['*Application.java'] },
+  // Mobile / Multiplatform
+  { name: 'flutter', category: 'framework', configFiles: ['pubspec.yaml'] },
+
+  // Java / Kotlin
+  { name: 'spring-boot', category: 'framework', filePatterns: ['*Application.java', '*Application.kt'] },
   { name: 'gradle', category: 'build', configFiles: ['build.gradle', 'build.gradle.kts'] },
   { name: 'maven', category: 'build', configFiles: ['pom.xml'] },
 
-  // Database
-  { name: 'prisma', category: 'framework', configFiles: ['prisma/schema.prisma'] },
+  // Database & Schemas
+  { name: 'prisma', category: 'framework', configFiles: ['prisma/schema.prisma'], filePatterns: ['*.prisma'] },
   { name: 'drizzle', category: 'framework', deps: ['drizzle-orm'] },
   { name: 'typeorm', category: 'framework', deps: ['typeorm'] },
   { name: 'sqlalchemy', category: 'framework', deps: ['sqlalchemy'] },
 
-  // Misc
+  // Misc & Infra
   { name: 'tailwindcss', category: 'framework', configFiles: ['tailwind.config.js', 'tailwind.config.ts'] },
-  { name: 'graphql', category: 'framework', deps: ['graphql', '@apollo/server'] },
+  { name: 'graphql', category: 'framework', deps: ['graphql', '@apollo/server'], filePatterns: ['*.graphql', '*.gql'] },
   { name: 'trpc', category: 'framework', deps: ['@trpc/server'] },
+  { name: 'openapi', category: 'framework', configFiles: ['openapi.yaml', 'openapi.yml', 'openapi.json', 'swagger.yaml', 'swagger.json'] },
+  { name: 'terraform', category: 'runtime', filePatterns: ['*.tf'] },
   { name: 'docker', category: 'runtime', configFiles: ['Dockerfile', 'docker-compose.yml', 'docker-compose.yaml'] },
 ];
+
+/** Web frameworks that register HTTP routes */
+export const WEB_FRAMEWORKS = new Set([
+  'express', 'fastify', 'hono', 'koa', 'nest', 'next.js', 'nuxt', 'sveltekit', 'remix', 'astro',
+  'django', 'flask', 'fastapi', 'gin', 'echo', 'fiber', 'actix-web', 'rocket', 'axum',
+  'rails', 'sinatra', 'spring-boot', 'openapi',
+]);
 
 // ─── Detection ────────────────────────────────────────────────────
 export interface Detected {
@@ -101,9 +115,20 @@ export interface Detected {
   linters: string[];
   runtimes: string[];
   packageManager: string;
+  hasLockfile: boolean;
 }
 
-export function detectAll(root: string, packageDeps?: Record<string, string>): Detected {
+function matchesWildcardFile(filePath: string, pattern: string): boolean {
+  const name = basename(filePath);
+  const regex = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+  return regex.test(name) || regex.test(filePath);
+}
+
+export function detectAll(
+  root: string,
+  packageDeps?: Record<string, string>,
+  knownRelPaths?: string[],
+): Detected {
   const frameworks: string[] = [];
   const buildTools: string[] = [];
   const testFrameworks: string[] = [];
@@ -117,7 +142,6 @@ export function detectAll(root: string, packageDeps?: Record<string, string>): D
   for (const sig of SIGNATURES) {
     let matched = false;
 
-    // Check config files
     if (sig.configFiles) {
       for (const cf of sig.configFiles) {
         if (existsSync(join(root, cf))) {
@@ -127,7 +151,6 @@ export function detectAll(root: string, packageDeps?: Record<string, string>): D
       }
     }
 
-    // Check dependencies
     if (!matched && sig.deps) {
       for (const dep of sig.deps) {
         if (depNames.has(dep)) {
@@ -137,13 +160,13 @@ export function detectAll(root: string, packageDeps?: Record<string, string>): D
       }
     }
 
-    // Check file patterns (simple glob check via package info or known dirs)
     if (!matched && sig.filePatterns) {
       for (const pattern of sig.filePatterns) {
         if (pattern.includes('*')) {
-          // We can't glob here, but we check if the extension is common
-          // This is a heuristic — proper detection uses the walker
-          matched = false;
+          if (knownRelPaths && knownRelPaths.some(p => matchesWildcardFile(p, pattern))) {
+            matched = true;
+            break;
+          }
         } else if (existsSync(join(root, pattern))) {
           matched = true;
           break;
@@ -162,8 +185,9 @@ export function detectAll(root: string, packageDeps?: Record<string, string>): D
     }
   }
 
-  // Package manager detection
+  // Package manager & exact lockfile detection
   let packageManager = 'unknown';
+  let hasLockfile = true;
   if (existsSync(join(root, 'pnpm-lock.yaml'))) packageManager = 'pnpm';
   else if (existsSync(join(root, 'yarn.lock'))) packageManager = 'yarn';
   else if (existsSync(join(root, 'bun.lockb')) || existsSync(join(root, 'bun.lock'))) packageManager = 'bun';
@@ -172,11 +196,20 @@ export function detectAll(root: string, packageDeps?: Record<string, string>): D
   else if (existsSync(join(root, 'go.sum'))) packageManager = 'go-mod';
   else if (existsSync(join(root, 'Pipfile.lock'))) packageManager = 'pipenv';
   else if (existsSync(join(root, 'poetry.lock'))) packageManager = 'poetry';
+  else if (existsSync(join(root, 'uv.lock'))) packageManager = 'uv';
   else if (existsSync(join(root, 'Gemfile.lock'))) packageManager = 'bundler';
   else if (existsSync(join(root, 'gradle.lockfile'))) packageManager = 'gradle';
-  else if (existsSync(join(root, 'package.json'))) packageManager = 'npm'; // fallback
+  else if (existsSync(join(root, 'Package.resolved'))) packageManager = 'swift-spm';
+  else if (existsSync(join(root, 'pubspec.lock'))) packageManager = 'pub';
+  else {
+    hasLockfile = false;
+    if (existsSync(join(root, 'package.json'))) packageManager = 'npm';
+    else if (existsSync(join(root, 'Cargo.toml'))) packageManager = 'cargo';
+    else if (existsSync(join(root, 'go.mod'))) packageManager = 'go-mod';
+    else if (existsSync(join(root, 'pyproject.toml'))) packageManager = 'pip';
+  }
 
-  return { frameworks, buildTools, testFrameworks, linters, runtimes, packageManager };
+  return { frameworks, buildTools, testFrameworks, linters, runtimes, packageManager, hasLockfile };
 }
 
 /** Parse package.json and return relevant fields */
@@ -199,6 +232,7 @@ export function parsePackageJson(root: string): Record<string, unknown> | null {
       scripts: pkg.scripts ? Object.keys(pkg.scripts) : [],
       main: pkg.main,
       module: pkg.module,
+      exports: pkg.exports,
       bin: pkg.bin,
       engines: pkg.engines,
     };

@@ -1,8 +1,8 @@
 import { resolveRoot, toPosix } from '../core/paths.js';
-import { walk } from '../core/walker.js';
-import { parseFile } from '../parsers/index.js';
-import { treeSitterManager } from '../parsers/treesitter.js';
-import { readFileSafe, resolveImportTarget } from '../core/utils.js';
+import { walk, SOURCE_LANGS } from '../core/walker.js';
+import { parseFile, treeSitterManager } from '../parsers/index.js';
+import { readFileSafe, resolveImportTarget, buildImportResolverContext } from '../core/utils.js';
+import { ensureFreshIndex } from '../core/sync.js';
 import { getEntryPoints } from './entry-points.js';
 import type { DeadCodeOutput, DeadCodeItem, SymbolKind } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
@@ -11,6 +11,8 @@ export interface FindDeadCodeOptions {
   includeTests?: boolean;
   ignorePatterns?: string[];
   minConfidence?: 'high' | 'medium';
+  limit?: number;
+  offset?: number;
 }
 
 interface FileExport {
@@ -24,6 +26,7 @@ interface RawImport {
   to: string;
   names: string[];
   isExternal: boolean;
+  isStarExport?: boolean;
 }
 
 export async function findDeadCode(
@@ -36,7 +39,12 @@ export async function findDeadCode(
     includeTests = false,
     ignorePatterns = [],
     minConfidence = 'medium',
+    limit,
+    offset = 0,
   } = options;
+
+  await ensureFreshIndex(projectRoot, cache);
+  const resolverCtx = buildImportResolverContext(projectRoot);
 
   // ── 1. Identify entry points ──────────────────────────────────
   const entryPoints = await getEntryPoints(root, cache);
@@ -49,7 +57,7 @@ export async function findDeadCode(
     }
   }
 
-  // ── 2. Gather data (cache-first, walk as fallback) ────────────
+  // ── 2. Gather data (bulk SQL on real CacheManager, graceful fallback for mocks) ──
   const indexedAt = cache.getIndexedAt();
   let cacheUsed = false;
 
@@ -66,34 +74,54 @@ export async function findDeadCode(
       allFiles.add(toPosix(f.path));
     }
 
-    const filesWithSymbols = cache.getFilesWithSymbols();
-    for (const f of filesWithSymbols) {
-      const overview = cache.getFileOverview(f.path);
-      if (overview) {
-        const exports: FileExport[] = [];
-        fileSymbolsCount.set(toPosix(f.path), overview.symbols.length);
-        for (const sym of overview.symbols) {
-          if (sym.exported) {
-            exports.push({ name: sym.name, kind: sym.kind as SymbolKind, line: sym.line });
-          }
+    if (typeof (cache as any).getAllExportedSymbols === 'function' && typeof (cache as any).getAllSymbolCounts === 'function') {
+      // Single bulk SQL query — eliminates N+1!
+      const counts = cache.getAllSymbolCounts();
+      for (const [p, count] of counts) {
+        fileSymbolsCount.set(toPosix(p), count);
+      }
+      // Files present in allFiles with 0 symbols (barrels)
+      for (const p of allFiles) {
+        if (!fileSymbolsCount.has(p)) fileSymbolsCount.set(p, 0);
+      }
+
+      const exportedRows = cache.getAllExportedSymbols();
+      for (const sym of exportedRows) {
+        const posixPath = toPosix(sym.file);
+        let list = fileExports.get(posixPath);
+        if (!list) {
+          list = [];
+          fileExports.set(posixPath, list);
         }
-        if (exports.length > 0) {
-          fileExports.set(toPosix(f.path), exports);
+        list.push({ name: sym.name, kind: sym.kind, line: sym.line });
+      }
+    } else {
+      // Fallback for unit-test mock caches
+      const filesWithSymbols = cache.getFilesWithSymbols();
+      for (const f of filesWithSymbols) {
+        const overview = cache.getFileOverview(f.path);
+        if (overview) {
+          const exports: FileExport[] = [];
+          fileSymbolsCount.set(toPosix(f.path), overview.symbols.length);
+          for (const sym of overview.symbols) {
+            if (sym.exported) {
+              exports.push({ name: sym.name, kind: sym.kind as SymbolKind, line: sym.line });
+            }
+          }
+          if (exports.length > 0) {
+            fileExports.set(toPosix(f.path), exports);
+          }
         }
       }
     }
 
-    rawImports = cache.getImportGraph('').filter(imp => !imp.isExternal);
+    rawImports = cache.getImportGraph('');
   } else {
-    try {
-      await treeSitterManager.init();
-    } catch {
-      // Fallback to regex
-    }
     const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
-    const sourceFiles = result.entries.filter(
-      e => !e.isDir && ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'rb', 'cs', 'php'].includes(e.lang),
-    );
+    const sourceFiles = result.entries.filter(e => !e.isDir && SOURCE_LANGS.has(e.lang));
+    try {
+      await treeSitterManager.ensureLanguagesForFiles(sourceFiles.map(f => f.path));
+    } catch {}
 
     for (const file of sourceFiles) {
       const posixRel = toPosix(file.relative);
@@ -116,38 +144,41 @@ export async function findDeadCode(
       }
 
       for (const imp of parsed.imports) {
-        if (!imp.isExternal) {
-          rawImports.push({
-            from: posixRel,
-            to: imp.from,
-            names: imp.names,
-            isExternal: false,
-          });
-        }
+        rawImports.push({
+          from: posixRel,
+          to: imp.from,
+          names: imp.names,
+          isExternal: imp.isExternal,
+          isStarExport: imp.isStarExport,
+        });
       }
     }
   }
+
+  // Filter out imports originating from test files when includeTests is false!
+  // (Fixes blindspot where dead production code only imported by a unit test was hidden!)
+  const activeImports = includeTests
+    ? rawImports
+    : rawImports.filter(imp => !isTestFile(imp.from));
 
   // ── 3. Build index: for each file, what names are imported from it ──
   const importedNames = new Map<string, Set<string>>();
   const filesWithIncomingImports = new Set<string>();
   const filesWithSideEffectImports = new Set<string>();
 
-  // A file is an intermediate pass-through re-exporter if it has 0 symbols in fileOverviews and is not an entry point
   const isIntermediateBarrel = (file: string): boolean => {
     if (entryPointPaths.has(file)) return false;
-    // If it has explicitly recorded symbols > 0, it has its own logic
     return fileSymbolsCount.has(file) && (fileSymbolsCount.get(file) ?? 0) === 0;
   };
 
-  // Step 3a: Non-intermediate files register direct demand
-  for (const imp of rawImports) {
-    const target = resolveImportTarget(imp.from, imp.to, allFiles);
+  for (const imp of activeImports) {
+    const target = resolveImportTarget(imp.from, imp.to, allFiles, resolverCtx);
     if (!target) continue;
 
     filesWithIncomingImports.add(target);
 
-    if (imp.names.length === 0) {
+    // Distinguish true side-effect import (`import './polyfill'`) from `export * from './types'`!
+    if (imp.names.length === 0 && !imp.isStarExport) {
       filesWithSideEffectImports.add(target);
       continue;
     }
@@ -158,13 +189,19 @@ export async function findDeadCode(
         namesSet = new Set();
         importedNames.set(target, namesSet);
       }
-      for (const name of imp.names) {
-        namesSet.add(name);
+      if (imp.isStarExport) {
+        // Non-barrel module doing `export * from './target'` re-exports all target symbols
+        const targetExps = fileExports.get(target) ?? [];
+        for (const te of targetExps) namesSet.add(te.name);
+      } else {
+        for (const name of imp.names) {
+          namesSet.add(name);
+        }
       }
     }
   }
 
-  // Step 3b: Transitive propagation of demand through intermediate barrel chains
+  // Transitive demand propagation through intermediate barrel chains (including `export *`)
   let changed = true;
   let passes = 0;
   const maxPasses = 10;
@@ -173,10 +210,10 @@ export async function findDeadCode(
     changed = false;
     passes++;
 
-    for (const imp of rawImports) {
+    for (const imp of activeImports) {
       if (!isIntermediateBarrel(imp.from)) continue;
 
-      const target = resolveImportTarget(imp.from, imp.to, allFiles);
+      const target = resolveImportTarget(imp.from, imp.to, allFiles, resolverCtx);
       if (!target) continue;
 
       const incomingDemandOnImporter = importedNames.get(imp.from);
@@ -188,8 +225,9 @@ export async function findDeadCode(
         importedNames.set(target, targetNames);
       }
 
+      const passesAll = imp.isStarExport || imp.names.length === 0 || imp.names.includes('*');
       for (const name of incomingDemandOnImporter) {
-        if ((imp.names.length === 0 || imp.names.includes(name)) && !targetNames.has(name)) {
+        if ((passesAll || imp.names.includes(name)) && !targetNames.has(name)) {
           targetNames.add(name);
           changed = true;
         }
@@ -290,20 +328,27 @@ export async function findDeadCode(
   });
   unusedFiles.sort((a, b) => a.file.localeCompare(b.file));
 
+  const totalUnusedExports = unusedExports.length;
+  const pagedExports = limit !== undefined
+    ? unusedExports.slice(offset, offset + limit)
+    : unusedExports.slice(offset);
+  const nextOffset = limit !== undefined && offset + pagedExports.length < totalUnusedExports
+    ? offset + pagedExports.length
+    : undefined;
+
   return {
-    unusedExports,
+    unusedExports: pagedExports,
     unusedFiles,
     summary: {
-      totalUnusedExports: unusedExports.length,
+      totalUnusedExports,
       totalUnusedFiles: unusedFiles.length,
       filesAnalyzed,
       exportsAnalyzed: totalExports,
       cacheUsed,
     },
+    nextOffset,
   };
 }
-
-// ─── Helpers ─────────────────────────────────────────────────────
 
 function isTestFile(filePath: string): boolean {
   const norm = toPosix(filePath);
@@ -311,7 +356,7 @@ function isTestFile(filePath: string): boolean {
   if (/\/(?:tests?|__tests__|spec)\//.test(norm)) return true;
   if (/\.(?:test|spec)\.(?:ts|tsx|js|jsx|py|go|rs|cs|rb)$/.test(norm)) return true;
   if (/(?:^|\/)test_[^/]+\.py$/.test(norm)) return true;
-  if (/_[^/]*_test\.go$/.test(norm)) return true;
+  if (/_test\.go$/.test(norm)) return true;
   return false;
 }
 

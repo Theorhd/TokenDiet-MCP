@@ -5,6 +5,7 @@ import { PythonParser } from './python.js';
 import { GoParser } from './go.js';
 import { RustParser } from './rust.js';
 import { treeSitterManager, TreeSitterManager } from './treesitter.js';
+import { parseSfcFile, parseSchemaFile } from './schemas.js';
 
 // ─── Parser Registry ────────────────────────────────────────────
 const parsers: Map<string, Parser> = new Map();
@@ -15,23 +16,43 @@ function register(parser: Parser): void {
   }
 }
 
-// Register built-in fallback parsers
 register(new TypeScriptParser());
 register(new PythonParser());
 register(new GoParser());
 register(new RustParser());
 
-/** Get parser for a file extension */
 export function getParser(ext: string): Parser | undefined {
   return parsers.get(ext);
 }
 
-/** Parse a file using Tree-Sitter first with transparent fallback to Regex */
+/** Lazily ensures the single required Tree-Sitter grammar is loaded, then parses */
+export async function parseFileAsync(
+  filePath: string,
+  content: string,
+): Promise<Omit<FileOverview, 'file' | 'lastModified'>> {
+  const lang = detectLanguage(filePath);
+  if (lang === 'vue' || lang === 'svelte') {
+    await treeSitterManager.getParser('typescript').catch(() => null);
+  } else {
+    await treeSitterManager.ensureLanguage(filePath).catch(() => null);
+  }
+  return parseFile(filePath, content);
+}
+
+/** Parse a file using Tree-Sitter first with transparent fallback to SFC/Schema/Regex parsers */
 export function parseFile(filePath: string, content: string): Omit<FileOverview, 'file' | 'lastModified'> {
   const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
   const lang = detectLanguage(filePath);
 
-  // 1. Try Tree-Sitter AST parser
+  // 0. SFC & Schema languages (Vue, Svelte, Prisma, SQL, GraphQL, Protobuf, Terraform)
+  if (lang === 'vue' || lang === 'svelte') {
+    return parseSfcFile(filePath, content, lang);
+  }
+  if (lang === 'prisma' || lang === 'sql' || lang === 'graphql' || lang === 'proto' || lang === 'tf') {
+    return parseSchemaFile(filePath, content, lang);
+  }
+
+  // 1. Tree-Sitter AST parser (if grammar loaded)
   const tsResult = treeSitterManager.parse(filePath, content);
   if (tsResult) {
     return tsResult;
@@ -52,11 +73,10 @@ export function parseFile(filePath: string, content: string): Omit<FileOverview,
     }
   }
 
-  // 3. Generic fallback: basic symbol extraction
+  // 3. Generic fallback
   return genericParse(lang, content);
 }
 
-// ─── Re-exports ──────────────────────────────────────────────────
 export { TypeScriptParser, PythonParser, GoParser, RustParser, treeSitterManager, TreeSitterManager };
 
 // ─── Generic fallback parser ────────────────────────────────────
@@ -65,7 +85,6 @@ function genericParse(language: string, content: string): Omit<FileOverview, 'fi
   const symbols: SymbolInfo[] = [];
   const imports: ImportInfo[] = [];
 
-  // Extended heuristic regex patterns
   const patterns: Record<string, RegExp> = {
     function: /^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\(/,
     class: /^\s*(?:export\s+|public\s+|private\s+|protected\s+|final\s+|abstract\s+)*class\s+(\w+)/,

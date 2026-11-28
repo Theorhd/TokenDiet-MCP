@@ -4,29 +4,8 @@ import * as os from 'node:os';
 import type { InstallOptions, InstallResult, TargetAdapter, TargetStatus } from '../types.js';
 import { getMcpServerConfig } from '../utils/command.js';
 import { mergeJsonFile, removeJsonKey } from '../utils/json-merge.js';
-import { getSkillContent } from '../embedded-skill.js';
-
-const TOKENDIET_TOOLS = [
-  'get_global_project',
-  'get_project_summary',
-  'get_directory_tree',
-  'get_config_digest',
-  'get_entry_points',
-  'get_architecture_notes',
-  'get_module_graph',
-  'find_dead_code',
-  'get_file_overview',
-  'get_symbol_body',
-  'get_type_definitions',
-  'get_symbol_references',
-  'get_changed_symbols',
-  'get_folded_file',
-  'get_impact_analysis',
-  'get_diff_summary',
-  'get_workspaces',
-  'search_symbols',
-  'refresh_index',
-];
+import { getSkillContent, getRuleContent } from '../embedded-skill.js';
+import { ALL_TOOL_NAMES } from '../../server.js';
 
 export class AntigravityAdapter implements TargetAdapter {
   readonly name = 'antigravity';
@@ -66,6 +45,7 @@ export class AntigravityAdapter implements TargetAdapter {
     try {
       const serverConfig = getMcpServerConfig(options);
       const skillContent = options.skillContent || getSkillContent();
+      const ruleContent = options.ruleContent || getRuleContent();
 
       // 1. Update mcp_config.json
       await mergeJsonFile(
@@ -81,8 +61,8 @@ export class AntigravityAdapter implements TargetAdapter {
       );
       filesUpdated.push(paths.mcpConfig);
 
-      // 2. Update settings.json to auto-grant MCP permissions
-      const allowPermissions = TOKENDIET_TOOLS.map((t) => `mcp(tokendiet/${t})`);
+      // 2. Auto-grant permissions for ALL_TOOL_NAMES (single source of truth — zero drift!)
+      const allowPermissions = ALL_TOOL_NAMES.map((t) => `mcp(tokendiet/${t})`);
       await mergeJsonFile(
         paths.settings,
         (current) => {
@@ -100,17 +80,17 @@ export class AntigravityAdapter implements TargetAdapter {
       );
       filesUpdated.push(paths.settings);
 
-      // 3. Write SKILL.md
+      // 3. Write full SKILL.md (loaded on-demand)
       await fs.mkdir(paths.skillDir, { recursive: true });
       await fs.writeFile(paths.skillFile, skillContent, 'utf-8');
       filesUpdated.push(paths.skillFile);
 
-      // 4. Write Rule file
+      // 4. Write ultra-compact RULE.md (~250 tokens) to always-loaded rules file!
       await fs.mkdir(path.dirname(paths.ruleFile), { recursive: true });
-      await fs.writeFile(paths.ruleFile, skillContent, 'utf-8');
+      await fs.writeFile(paths.ruleFile, ruleContent, 'utf-8');
       filesUpdated.push(paths.ruleFile);
 
-      // 5. Clear stale tool cache in Antigravity directories so it refreshes all 16 tools
+      // 5. Clear stale tool cache so Antigravity picks up all tools immediately
       for (const cacheDir of paths.mcpCacheDirs) {
         try {
           await fs.rm(cacheDir, { recursive: true, force: true });
@@ -121,7 +101,7 @@ export class AntigravityAdapter implements TargetAdapter {
         target: this.name,
         displayName: this.displayName,
         success: true,
-        message: 'Successfully installed TokenDiet MCP, rules, and skill into Antigravity',
+        message: 'Successfully installed TokenDiet MCP, compact rule, and skill into Antigravity',
         filesUpdated,
       };
     } catch (err: any) {
@@ -141,7 +121,6 @@ export class AntigravityAdapter implements TargetAdapter {
     const filesUpdated: string[] = [];
 
     try {
-      // 1. Remove from mcp_config.json
       await removeJsonKey(paths.mcpConfig, (current) => {
         if (current.mcpServers) {
           delete current.mcpServers.tokendiet;
@@ -149,7 +128,6 @@ export class AntigravityAdapter implements TargetAdapter {
       });
       filesUpdated.push(paths.mcpConfig);
 
-      // 2. Remove permissions from settings.json
       await removeJsonKey(paths.settings, (current) => {
         if (Array.isArray(current?.permissions?.allow)) {
           current.permissions.allow = current.permissions.allow.filter(
@@ -159,7 +137,6 @@ export class AntigravityAdapter implements TargetAdapter {
       });
       filesUpdated.push(paths.settings);
 
-      // 3. Remove skill and rule files
       try {
         await fs.rm(paths.skillDir, { recursive: true, force: true });
         filesUpdated.push(paths.skillDir);
@@ -170,7 +147,6 @@ export class AntigravityAdapter implements TargetAdapter {
         filesUpdated.push(paths.ruleFile);
       } catch {}
 
-      // 4. Remove cached MCP schemas
       for (const cacheDir of paths.mcpCacheDirs) {
         try {
           await fs.rm(cacheDir, { recursive: true, force: true });

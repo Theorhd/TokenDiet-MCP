@@ -1,15 +1,35 @@
+// ─── Output Format & Profiles ────────────────────────────────────
+export type OutputFormat = 'compact' | 'json';
+export type ToolProfile = 'minimal' | 'standard' | 'full';
+
 // ─── Symbol Kinds ───────────────────────────────────────────────
 export type SymbolKind =
   | 'function' | 'method' | 'class' | 'interface' | 'type'
   | 'enum' | 'const' | 'let' | 'var' | 'struct' | 'trait'
   | 'module' | 'namespace';
 
-// ─── Import / Export ────────────────────────────────────────────
+// ─── Import / Export / Call ──────────────────────────────────────
 export interface ImportInfo {
   from: string;
   names: string[];
   isExternal: boolean;
   isDefault: boolean;
+  isTypeOnly?: boolean;
+  isStarExport?: boolean;
+}
+
+export interface ReExportInfo {
+  name: string;
+  exportedAs: string;
+  from: string;
+  line: number;
+  isStar?: boolean;
+}
+
+export interface CallInfo {
+  callerSymbol: string;
+  calleeName: string;
+  line: number;
 }
 
 export interface ExportInfo {
@@ -17,6 +37,7 @@ export interface ExportInfo {
   kind: SymbolKind;
   line: number;
   endLine?: number;
+  parentSymbol?: string;
   signature: string;       // ≤ 90 chars, truncated with …
   doc: string;             // first sentence of docblock, ≤ 200 chars
   exported: boolean;       // always true here, but used in SymbolInfo
@@ -27,25 +48,28 @@ export interface SymbolInfo {
   kind: SymbolKind;
   line: number;
   endLine?: number;
+  parentSymbol?: string;
   signature: string;
   doc: string;
   exported: boolean;
 }
 
 // ─── File Overview ──────────────────────────────────────────────
-export type Precision = 'full' | 'approx';
+export type Precision = 'full' | 'approx' | 'semantic';
 
 export interface FileOverview {
   file: string;
   language: string;
-  tier?: 'tree-sitter' | 'regex';
+  tier?: 'tree-sitter' | 'regex' | 'lsp';
   purpose: string;
   lines: number;
   bytes: number;
   lastModified: string;
   imports: ImportInfo[];
   exports: ExportInfo[];
+  reExports?: ReExportInfo[];
   symbols: SymbolInfo[];
+  calls?: CallInfo[];
   precision: Precision;
 }
 
@@ -114,13 +138,16 @@ export interface SearchResult {
   kind: SymbolKind;
   file: string;
   line: number;
+  parentSymbol?: string;
   signature: string;
+  doc?: string;
 }
 
 export interface SearchOutput {
   matches: SearchResult[];
   totalMatches: number;
   truncated: number;
+  nextOffset?: number;
 }
 
 // ─── Config Digest ──────────────────────────────────────────────
@@ -184,8 +211,11 @@ export interface CacheEntry {
   tier: 'tree-sitter' | 'regex' | 'skip';
   lines: number;
   bytes: number;
+  contentHash?: string;
   symbols: SymbolInfo[];
   imports: ImportInfo[];
+  reExports?: ReExportInfo[];
+  calls?: CallInfo[];
   precision: Precision;
 }
 
@@ -217,6 +247,7 @@ export interface DeadCodeOutput {
     exportsAnalyzed: number;
     cacheUsed: boolean;
   };
+  nextOffset?: number;
 }
 
 // ─── Global Project (combined tool) ─────────────────────────────
@@ -230,16 +261,30 @@ export interface GlobalProjectOutput {
   elapsedMs: number;
 }
 
-// ─── Symbol Body ────────────────────────────────────────────────
+// ─── Symbol Body & Batch ────────────────────────────────────────
 export interface SymbolBodyOutput {
   file: string;
   symbol: string;
   kind: SymbolKind;
+  parentSymbol?: string;
   line: number;
   endLine: number;
   signature: string;
   doc: string;
   body: string;
+  _truncated?: string;
+}
+
+export interface SymbolBodiesOutput {
+  items: Array<SymbolBodyOutput | { file: string; symbol: string; error: string }>;
+  totalRequested: number;
+  totalFound: number;
+  _truncated?: string;
+}
+
+export interface FilesOverviewOutput {
+  files: Array<FileOverview | { file: string; error: string }>;
+  totalFiles: number;
   _truncated?: string;
 }
 
@@ -256,6 +301,7 @@ export interface TypeDefItem {
 export interface TypeDefinitionsOutput {
   types: TypeDefItem[];
   totalTypes: number;
+  nextOffset?: number;
   _truncated?: string;
 }
 
@@ -265,12 +311,14 @@ export interface SymbolReference {
   line: number;
   preview: string;
   isImport: boolean;
+  enclosingSymbol?: string;
 }
 
 export interface SymbolReferencesOutput {
   symbol: string;
   references: SymbolReference[];
   totalReferences: number;
+  nextOffset?: number;
   _truncated?: string;
 }
 
@@ -280,12 +328,22 @@ export interface ChangedSymbolsOptions {
   base?: string;
 }
 
+export interface ChangedSymbolDetail {
+  name: string;
+  kind: SymbolKind;
+  change: 'added' | 'modified' | 'removed';
+  beforeSignature?: string;
+  afterSignature?: string;
+  breaking?: boolean;
+}
+
 export interface ChangedFileSummary {
   file: string;
   status: 'modified' | 'added' | 'deleted' | 'untracked';
   addedSymbols: string[];
   modifiedSymbols: string[];
   removedSymbols: string[];
+  symbolChanges?: ChangedSymbolDetail[];
 }
 
 export interface ChangedSymbolsOutput {
@@ -320,6 +378,7 @@ export interface DiffSummaryOutput {
   totalAddedSymbols: number;
   totalModifiedSymbols: number;
   totalRemovedSymbols: number;
+  breakingChanges?: Array<{ file: string; symbol: string; before?: string; after?: string }>;
   criticalChanges: Array<{
     file: string;
     impactedFiles: number;
@@ -345,6 +404,98 @@ export interface WorkspacesOutput {
   rootPackageName?: string;
   packages: WorkspacePackage[];
   totalPackages: number;
+}
+
+// ─── Call Graph ─────────────────────────────────────────────────
+export interface CallGraphEdge {
+  callerFile: string;
+  callerSymbol: string;
+  calleeName: string;
+  calleeFile?: string;
+  line: number;
+}
+
+export interface CallGraphOutput {
+  symbol: string;
+  file?: string;
+  callers: CallGraphEdge[];
+  callees: CallGraphEdge[];
+  totalCallers: number;
+  totalCallees: number;
+}
+
+// ─── Smart Context Pack ─────────────────────────────────────────
+export interface ContextPackSection {
+  role: 'target' | 'type' | 'callee' | 'caller' | 'test';
+  file: string;
+  symbol?: string;
+  line?: number;
+  content: string;
+  tokens: number;
+}
+
+export interface ContextPackOutput {
+  target: string;
+  budgetTokens: number;
+  usedTokens: number;
+  sections: ContextPackSection[];
+  omittedCount: number;
+}
+
+// ─── Structural Pattern Search ──────────────────────────────────
+export type StructuralPatternType = 'todos' | 'env_vars' | 'implements' | 'routes' | 'exports_by_kind';
+
+export interface PatternMatch {
+  file: string;
+  line: number;
+  match: string;
+  detail?: string;
+}
+
+export interface SearchPatternsOutput {
+  pattern: StructuralPatternType;
+  matches: PatternMatch[];
+  totalMatches: number;
+  nextOffset?: number;
+}
+
+// ─── Token Telemetry Metrics ────────────────────────────────────
+export interface TokenMetricsByTool {
+  tool: string;
+  calls: number;
+  returnedTokens: number;
+  rawEquivalentTokens: number;
+  savedTokens: number;
+  savingsPct: number;
+}
+
+export interface TokenMetricsOutput {
+  totalCalls: number;
+  totalReturnedTokens: number;
+  totalRawEquivalentTokens: number;
+  totalSavedTokens: number;
+  overallSavingsPct: number;
+  byTool: TokenMetricsByTool[];
+}
+
+// ─── LSP Diagnostics (Tier 3 Optional) ──────────────────────────
+export interface DiagnosticItem {
+  file: string;
+  line: number;
+  column: number;
+  severity: 'error' | 'warning' | 'info' | 'hint';
+  code?: string;
+  message: string;
+  source: string;
+}
+
+export interface DiagnosticsOutput {
+  engine: string;
+  available: boolean;
+  diagnostics: DiagnosticItem[];
+  errorCount: number;
+  warningCount: number;
+  note?: string;
 }
 
 // ─── Tool Context ───────────────────────────────────────────────

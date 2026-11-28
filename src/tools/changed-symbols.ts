@@ -1,12 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { resolveRoot, toPosix, resolveSecurePath } from '../core/paths.js';
-import { parseFile } from '../parsers/index.js';
-import { treeSitterManager } from '../parsers/treesitter.js';
+import { parseFileAsync } from '../parsers/index.js';
 import { readFileSafe } from '../core/utils.js';
 import type { CacheManager } from '../core/cache.js';
-import type { ChangedSymbolsOptions, ChangedSymbolsOutput, ChangedFileSummary } from '../types/index.js';
+import type {
+  ChangedSymbolsOptions,
+  ChangedSymbolsOutput,
+  ChangedFileSummary,
+  ChangedSymbolDetail,
+  SymbolInfo,
+} from '../types/index.js';
 
-// Strict regex allowing only safe git ref characters, blocking options starting with '-'
 const GIT_REF_REGEX = /^[a-zA-Z0-9_./^~@-]+$/;
 
 function unquoteGitPath(pathStr: string): string {
@@ -14,6 +18,14 @@ function unquoteGitPath(pathStr: string): string {
     return pathStr.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
   }
   return pathStr;
+}
+
+function symKey(s: SymbolInfo): string {
+  return `${s.parentSymbol ?? ''}:${s.kind}:${s.name}`;
+}
+
+function displaySymName(s: SymbolInfo): string {
+  return s.parentSymbol ? `${s.parentSymbol}.${s.name}` : s.name;
 }
 
 export async function getChangedSymbols(
@@ -61,12 +73,6 @@ export async function getChangedSymbols(
       return { branch, changedFiles: [], totalFilesChanged: 0 };
     }
 
-    try {
-      await treeSitterManager.init();
-    } catch {
-      // Fallback to regex
-    }
-
     const lines = statusOutput.split('\n');
 
     for (const line of lines) {
@@ -85,7 +91,6 @@ export async function getChangedSymbols(
         else if (statusCode.startsWith('D')) status = 'deleted';
         else if (statusCode.startsWith('R')) {
           status = 'modified';
-          // Git rename format: R100 oldPath newPath
           const renameParts = rawFilePath.split(/\s+/);
           rawFilePath = renameParts[renameParts.length - 1] ?? rawFilePath;
         } else status = 'modified';
@@ -104,14 +109,14 @@ export async function getChangedSymbols(
 
       const filePath = unquoteGitPath(rawFilePath);
 
-      // Skip non-code files
-      if (!filePath.match(/\.(ts|tsx|js|jsx|py|go|rs|java|rb|php|c|cpp|h|hpp|cs|swift|kt)$/i)) {
+      if (!filePath.match(/\.(ts|tsx|js|jsx|py|go|rs|java|rb|php|c|cpp|h|hpp|cs|swift|kt|dart|zig|vue|svelte)$/i)) {
         continue;
       }
 
       let addedSymbols: string[] = [];
       let modifiedSymbols: string[] = [];
       let removedSymbols: string[] = [];
+      const symbolChanges: ChangedSymbolDetail[] = [];
 
       let fullCurrentPath = '';
       try {
@@ -119,7 +124,24 @@ export async function getChangedSymbols(
       } catch {
         continue;
       }
-      const currentContent = status === 'deleted' ? null : readFileSafe(fullCurrentPath);
+
+      // FIX: When stagedOnly is true, read the STAGED index blob (`git show :filePath`), NOT the working tree file!
+      let currentContent: string | null = null;
+      if (status !== 'deleted') {
+        if (stagedOnly && !base) {
+          try {
+            currentContent = execFileSync('git', ['-c', 'core.quotePath=false', 'show', `:${filePath}`], {
+              cwd: projectRoot,
+              encoding: 'utf-8',
+              stdio: ['pipe', 'pipe', 'ignore'],
+            });
+          } catch {
+            currentContent = readFileSafe(fullCurrentPath);
+          }
+        } else {
+          currentContent = readFileSafe(fullCurrentPath);
+        }
+      }
 
       let oldContent: string | null = null;
       if (status !== 'untracked') {
@@ -135,43 +157,91 @@ export async function getChangedSymbols(
         }
       }
 
-      if (currentContent && oldContent) {
-        const currentParsed = parseFile(fullCurrentPath, currentContent);
-        const oldParsed = parseFile(fullCurrentPath, oldContent);
+      if (currentContent !== null && oldContent !== null) {
+        const currentParsed = await parseFileAsync(fullCurrentPath, currentContent);
+        const oldParsed = await parseFileAsync(fullCurrentPath, oldContent);
         const currentLines = currentContent.split('\n');
         const oldLines = oldContent.split('\n');
 
-        const oldSymMap = new Map(oldParsed.symbols.map(s => [s.name, s]));
-        const newSymMap = new Map(currentParsed.symbols.map(s => [s.name, s]));
+        const oldSymMap = new Map(oldParsed.symbols.map(s => [symKey(s), s]));
+        const newSymMap = new Map(currentParsed.symbols.map(s => [symKey(s), s]));
 
-        for (const [name, sym] of newSymMap) {
-          const old = oldSymMap.get(name);
+        for (const [key, sym] of newSymMap) {
+          const old = oldSymMap.get(key);
+          const disp = displaySymName(sym);
           if (!old) {
-            addedSymbols.push(name);
+            addedSymbols.push(disp);
+            symbolChanges.push({
+              name: disp,
+              kind: sym.kind,
+              change: 'added',
+              afterSignature: sym.signature,
+            });
           } else if (old.signature !== sym.signature) {
-            modifiedSymbols.push(name);
+            modifiedSymbols.push(disp);
+            symbolChanges.push({
+              name: disp,
+              kind: sym.kind,
+              change: 'modified',
+              beforeSignature: old.signature,
+              afterSignature: sym.signature,
+              breaking: Boolean(old.exported),
+            });
           } else if (old.endLine && sym.endLine && old.endLine >= old.line && sym.endLine >= sym.line) {
             const oldBody = oldLines.slice(old.line - 1, old.endLine).join('\n');
             const newBody = currentLines.slice(sym.line - 1, sym.endLine).join('\n');
             if (oldBody !== newBody) {
-              modifiedSymbols.push(name);
+              modifiedSymbols.push(disp);
+              symbolChanges.push({
+                name: disp,
+                kind: sym.kind,
+                change: 'modified',
+                beforeSignature: old.signature,
+                afterSignature: sym.signature,
+                breaking: false,
+              });
             }
           } else if (old.line !== sym.line) {
-            modifiedSymbols.push(name);
+            modifiedSymbols.push(disp);
           }
         }
 
-        for (const [name] of oldSymMap) {
-          if (!newSymMap.has(name)) {
-            removedSymbols.push(name);
+        for (const [key, old] of oldSymMap) {
+          if (!newSymMap.has(key)) {
+            const disp = displaySymName(old);
+            removedSymbols.push(disp);
+            symbolChanges.push({
+              name: disp,
+              kind: old.kind,
+              change: 'removed',
+              beforeSignature: old.signature,
+              breaking: Boolean(old.exported),
+            });
           }
         }
-      } else if (currentContent && (status === 'added' || status === 'untracked')) {
-        const parsed = parseFile(fullCurrentPath, currentContent);
-        addedSymbols = parsed.symbols.map(s => s.name);
-      } else if (oldContent && status === 'deleted') {
-        const parsed = parseFile(fullCurrentPath, oldContent);
-        removedSymbols = parsed.symbols.map(s => s.name);
+      } else if (currentContent !== null && (status === 'added' || status === 'untracked')) {
+        const parsed = await parseFileAsync(fullCurrentPath, currentContent);
+        addedSymbols = parsed.symbols.map(displaySymName);
+        for (const s of parsed.symbols) {
+          symbolChanges.push({
+            name: displaySymName(s),
+            kind: s.kind,
+            change: 'added',
+            afterSignature: s.signature,
+          });
+        }
+      } else if (oldContent !== null && status === 'deleted') {
+        const parsed = await parseFileAsync(fullCurrentPath, oldContent);
+        removedSymbols = parsed.symbols.map(displaySymName);
+        for (const s of parsed.symbols) {
+          symbolChanges.push({
+            name: displaySymName(s),
+            kind: s.kind,
+            change: 'removed',
+            beforeSignature: s.signature,
+            breaking: Boolean(s.exported),
+          });
+        }
       }
 
       changedFiles.push({
@@ -180,6 +250,7 @@ export async function getChangedSymbols(
         addedSymbols,
         modifiedSymbols,
         removedSymbols,
+        symbolChanges: symbolChanges.length > 0 ? symbolChanges : undefined,
       });
     }
   } catch {

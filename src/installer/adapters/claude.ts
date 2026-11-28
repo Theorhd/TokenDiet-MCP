@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import type { InstallOptions, InstallResult, TargetAdapter, TargetStatus } from '../types.js';
 import { getMcpServerConfig } from '../utils/command.js';
 import { mergeJsonFile, removeJsonKey } from '../utils/json-merge.js';
-import { getSkillContent } from '../embedded-skill.js';
+import { getSkillContent, getRuleContent } from '../embedded-skill.js';
 
 const TOKENDIET_SECTION_START = '<!-- TOKENDIET_START -->';
 const TOKENDIET_SECTION_END = '<!-- TOKENDIET_END -->';
@@ -47,8 +47,8 @@ export class ClaudeAdapter implements TargetAdapter {
     try {
       const serverConfig = getMcpServerConfig(options);
       const skillContent = options.skillContent || getSkillContent();
+      const ruleContent = options.ruleContent || getRuleContent();
 
-      // 1. Update ~/.claude/.mcp.json
       await mergeJsonFile(
         paths.mcpConfig,
         (current) => ({
@@ -65,13 +65,11 @@ export class ClaudeAdapter implements TargetAdapter {
       );
       filesUpdated.push(paths.mcpConfig);
 
-      // 2. Also update ~/.claude.json if it exists
       try {
         await fs.access(paths.claudeJson);
         await mergeJsonFile(
           paths.claudeJson,
           (current) => {
-            // Clean up any legacy per-project tokendiet configurations to prevent scope conflicts
             for (const key of Object.keys(current)) {
               if (current[key] && typeof current[key] === 'object' && current[key].mcpServers?.tokendiet) {
                 delete current[key].mcpServers.tokendiet;
@@ -93,20 +91,20 @@ export class ClaudeAdapter implements TargetAdapter {
         filesUpdated.push(paths.claudeJson);
       } catch {}
 
-      // 3. Write SKILL.md in ~/.claude/skills/tokendiet-mcp/
+      // Write full SKILL.md (loaded on-demand)
       await fs.mkdir(paths.skillDir, { recursive: true });
       await fs.writeFile(paths.skillFile, skillContent, 'utf-8');
       filesUpdated.push(paths.skillFile);
 
-      // 4. Update CLAUDE.md with TokenDiet rule block
-      await this.updateClaudeMd(paths.claudeMd, skillContent, options.backup ?? true);
+      // Inject ultra-compact RULE.md (~250 tokens) into always-loaded CLAUDE.md (-85% per-turn tax!)
+      await this.updateClaudeMd(paths.claudeMd, ruleContent, options.backup ?? true);
       filesUpdated.push(paths.claudeMd);
 
       return {
         target: this.name,
         displayName: this.displayName,
         success: true,
-        message: 'Successfully installed TokenDiet MCP, rules, and skill into Claude Code',
+        message: 'Successfully installed TokenDiet MCP, compact rule, and skill into Claude Code',
         filesUpdated,
       };
     } catch (err: any) {
@@ -121,7 +119,7 @@ export class ClaudeAdapter implements TargetAdapter {
     }
   }
 
-  private async updateClaudeMd(claudeMdPath: string, skillContent: string, backup: boolean) {
+  private async updateClaudeMd(claudeMdPath: string, ruleContent: string, backup: boolean) {
     let currentContent = '';
     try {
       currentContent = await fs.readFile(claudeMdPath, 'utf-8');
@@ -132,7 +130,7 @@ export class ClaudeAdapter implements TargetAdapter {
       await fs.mkdir(path.dirname(claudeMdPath), { recursive: true });
     }
 
-    const section = `${TOKENDIET_SECTION_START}\n${skillContent}\n${TOKENDIET_SECTION_END}`;
+    const section = `${TOKENDIET_SECTION_START}\n${ruleContent}\n${TOKENDIET_SECTION_END}`;
 
     if (currentContent.includes(TOKENDIET_SECTION_START)) {
       const regex = new RegExp(`${TOKENDIET_SECTION_START}[\\s\\S]*?${TOKENDIET_SECTION_END}`, 'g');
@@ -149,7 +147,6 @@ export class ClaudeAdapter implements TargetAdapter {
     const filesUpdated: string[] = [];
 
     try {
-      // 1. Remove from .mcp.json
       await removeJsonKey(paths.mcpConfig, (current) => {
         if (current.mcpServers) {
           delete current.mcpServers.tokendiet;
@@ -157,7 +154,6 @@ export class ClaudeAdapter implements TargetAdapter {
       });
       filesUpdated.push(paths.mcpConfig);
 
-      // 2. Remove from claude.json if present
       try {
         await removeJsonKey(paths.claudeJson, (current) => {
           if (current.mcpServers) {
@@ -172,13 +168,11 @@ export class ClaudeAdapter implements TargetAdapter {
         filesUpdated.push(paths.claudeJson);
       } catch {}
 
-      // 3. Remove skill file
       try {
         await fs.rm(paths.skillDir, { recursive: true, force: true });
         filesUpdated.push(paths.skillDir);
       } catch {}
 
-      // 4. Remove section from CLAUDE.md
       try {
         const content = await fs.readFile(paths.claudeMd, 'utf-8');
         if (content.includes(TOKENDIET_SECTION_START)) {

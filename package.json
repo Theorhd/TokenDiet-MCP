@@ -1,7 +1,7 @@
 {
   "name": "tokendiet-mcp",
-  "version": "0.5.0",
-  "description": "Token-efficient MCP server for codebase architecture exploration. Save 70-90% tokens when an AI agent needs to understand a project.",
+  "version": "0.6.0",
+  "description": "Token-efficient MCP server for codebase architecture exploration. Save 70-95% tokens when an AI agent needs to understand a project.",
   "type": "module",
   "main": "./dist/index.js",
   "repository": {
@@ -19,6 +19,7 @@
   "files": [
     "dist",
     "SKILL.md",
+    "RULE.md",
     "scripts/install.sh"
   ],
   "scripts": {

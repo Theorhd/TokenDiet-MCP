@@ -1,5 +1,5 @@
-import { walk, countLines } from '../core/walker.js';
-import { resolveRoot, displayPath, toPosix } from '../core/paths.js';
+import { walk, countLines, type WalkResult, type WalkEntry } from '../core/walker.js';
+import { resolveRoot, displayPath, toPosix, resolveSecurePath } from '../core/paths.js';
 import { formatBytes } from '../core/utils.js';
 import type { CacheManager } from '../core/cache.js';
 
@@ -10,18 +10,27 @@ export interface DirectoryTreeOptions {
   includeTests?: boolean;
   maxEntries?: number;
   format?: 'text' | 'json';
+  preWalk?: WalkResult;
 }
 
-interface TreeNode {
+interface DirNode {
   name: string;
-  path: string;
-  isDir: boolean;
-  size: number;
-  lang: string;
-  children: TreeNode[];
-  fileCount: number;
+  files: { name: string; path: string; size: number; lang: string; loc: number }[];
+  dirs: Map<string, DirNode>;
+  totalFiles: number;
   totalLoc: number;
-  entryPoint: boolean;
+}
+
+function isTestEntry(relPath: string): boolean {
+  const name = relPath.split('/').pop() ?? relPath;
+  const firstSeg = relPath.split('/')[0];
+  return (
+    name === 'test' || name === 'tests' || name === '__tests__' || name === 'spec' ||
+    name.includes('.test.') || name.includes('.spec.') ||
+    name.endsWith('_test.go') || (name.startsWith('test_') && name.endsWith('.py')) ||
+    relPath.includes('/test/') || relPath.includes('/tests/') || relPath.includes('/__tests__/') ||
+    firstSeg === 'test' || firstSeg === 'tests' || firstSeg === '__tests__'
+  );
 }
 
 export async function getDirectoryTree(
@@ -31,88 +40,93 @@ export async function getDirectoryTree(
 ): Promise<string> {
   const projectRoot = resolveRoot(root);
   const {
+    path: subPath,
     depth = 3,
     dirsOnly = false,
     includeTests = true,
     maxEntries = 200,
     format = 'text',
+    preWalk,
   } = options;
 
-  const result = walk(projectRoot, {
-    maxDepth: depth,
-    includeTests,
-    dirsOnly,
-    maxFiles: maxEntries,
-  });
+  // Wire the previously-ignored `path` option securely!
+  let targetRoot = projectRoot;
+  let subPrefix = '';
+  if (subPath) {
+    targetRoot = resolveSecurePath(projectRoot, subPath);
+    subPrefix = toPosix(displayPath(projectRoot, targetRoot)).replace(/\/$/, '');
+  }
 
-  const cachedLinesByAbsPath = new Map<string, number>();
+  let entries: WalkEntry[];
+  let skipped = 0;
+  let partial = false;
+
+  if (preWalk && !subPath) {
+    entries = [];
+    for (const e of preWalk.entries) {
+      if (dirsOnly && !e.isDir) continue;
+      if (!includeTests && isTestEntry(e.relative)) continue;
+      const segDepth = e.relative.split('/').length - 1;
+      if (segDepth > depth) continue;
+      if (entries.length >= maxEntries) {
+        partial = true;
+        break;
+      }
+      entries.push(e);
+    }
+    skipped = preWalk.skipped;
+  } else {
+    const result = walk(targetRoot, {
+      maxDepth: depth,
+      includeTests,
+      dirsOnly,
+      maxFiles: maxEntries,
+    });
+    entries = result.entries;
+    skipped = result.skipped;
+    partial = result.partial;
+  }
+
+  // Memoize line counts so every file is read AT MOST ONCE (fixes O(N*depth) disk reads!)
+  const locCache = new Map<string, number>();
   try {
     for (const f of cache.getAllFiles()) {
       if (f.lines > 0) {
-        cachedLinesByAbsPath.set(toPosix(f.path), f.lines);
+        locCache.set(toPosix(f.path), f.lines);
       }
     }
   } catch {
     // Ignore cache read failure
   }
+
   const getLoc = (absPath: string): number => {
     const rel = toPosix(displayPath(projectRoot, absPath));
-    return cachedLinesByAbsPath.get(rel) ?? countLines(absPath);
+    const hit = locCache.get(rel);
+    if (hit !== undefined) return hit;
+    const loc = countLines(absPath);
+    locCache.set(rel, loc);
+    return loc;
   };
+
+  const treeRoot = buildTreeWithAggregates(entries, getLoc);
+  const displayRootName = subPrefix || (targetRoot.split('/').pop() ?? targetRoot);
 
   if (format === 'json') {
     return JSON.stringify({
-      tree: buildJsonTree(result.entries, projectRoot, depth, getLoc),
-      _partial: result.partial || undefined,
-      _truncated: result.partial ? `${result.skipped} entries skipped` : undefined,
+      tree: nodeToJson(treeRoot, 0, depth),
+      _partial: partial || undefined,
+      _truncated: partial ? `${skipped} entries skipped` : undefined,
     });
   }
 
-  // Build text tree
-  return buildTextTree(result.entries, projectRoot, depth, result.partial, getLoc);
+  return buildTextTree(treeRoot, entries, displayRootName, depth, partial, getLoc);
 }
 
-function buildTextTree(
-  entries: { path: string; relative: string; isDir: boolean; size: number; lang: string }[],
-  root: string,
-  maxDepth: number,
-  partial: boolean,
+function buildTreeWithAggregates(
+  entries: WalkEntry[],
   getLoc: (absPath: string) => number,
-): string {
-  const lines: string[] = [];
-  const rootName = root.split('/').pop() ?? root;
-
-  // Count files in root
-  const rootFiles = entries.filter(e => !e.isDir && !e.relative.includes('/')).length;
-  const rootLoc = entries
-    .filter(e => !e.isDir && !e.relative.includes('/'))
-    .reduce((sum, e) => sum + getLoc(e.path), 0);
-  const rootSize = entries
-    .filter(e => !e.isDir && !e.relative.includes('/'))
-    .reduce((sum, e) => sum + e.size, 0);
-
-  lines.push(`${rootName}/ (${rootFiles} files, ${rootLoc} LOC, ${formatBytes(rootSize)})`);
-
-  // Build a tree structure
-  const tree = buildTree(entries);
-  renderTree(tree, '', true, root, lines, 0, maxDepth, getLoc);
-
-  if (partial) {
-    lines.push('...');
-    lines.push('(_truncated: max entries reached)');
-  }
-
-  return lines.join('\n');
-}
-
-interface DirNode {
-  name: string;
-  files: { name: string; path: string; size: number; lang: string }[];
-  dirs: Map<string, DirNode>;
-}
-
-function buildTree(entries: { path: string; relative: string; isDir: boolean; size: number; lang: string }[]): DirNode {
-  const root: DirNode = { name: '', files: [], dirs: new Map() };
+): DirNode {
+  const root: DirNode = { name: '', files: [], dirs: new Map(), totalFiles: 0, totalLoc: 0 };
 
   for (const entry of entries) {
     if (entry.relative === '' || entry.relative === '.') continue;
@@ -122,28 +136,71 @@ function buildTree(entries: { path: string; relative: string; isDir: boolean; si
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i] ?? '';
       if (i === parts.length - 1 && !entry.isDir) {
-        current.files.push({ name: part, path: entry.path, size: entry.size, lang: entry.lang });
+        current.files.push({
+          name: part,
+          path: entry.path,
+          size: entry.size,
+          lang: entry.lang,
+          loc: getLoc(entry.path),
+        });
       } else if (entry.isDir || i < parts.length - 1) {
         if (!current.dirs.has(part)) {
-          current.dirs.set(part, { name: part, files: [], dirs: new Map() });
+          current.dirs.set(part, { name: part, files: [], dirs: new Map(), totalFiles: 0, totalLoc: 0 });
         }
         current = current.dirs.get(part)!;
       }
     }
   }
 
+  // Single O(N) bottom-up pass for recursive fileCount & totalLoc
+  const computeTotals = (node: DirNode): { files: number; loc: number } => {
+    let files = node.files.length;
+    let loc = node.files.reduce((s, f) => s + f.loc, 0);
+    for (const child of node.dirs.values()) {
+      const sub = computeTotals(child);
+      files += sub.files;
+      loc += sub.loc;
+    }
+    node.totalFiles = files;
+    node.totalLoc = loc;
+    return { files, loc };
+  };
+  computeTotals(root);
+
   return root;
+}
+
+function buildTextTree(
+  tree: DirNode,
+  entries: WalkEntry[],
+  rootName: string,
+  maxDepth: number,
+  partial: boolean,
+  getLoc: (absPath: string) => number,
+): string {
+  const lines: string[] = [];
+
+  const rootFiles = entries.filter(e => !e.isDir && !e.relative.includes('/'));
+  const rootLoc = rootFiles.reduce((sum, e) => sum + getLoc(e.path), 0);
+  const rootSize = rootFiles.reduce((sum, e) => sum + e.size, 0);
+
+  lines.push(`${rootName}/ (${rootFiles.length} files, ${rootLoc} LOC, ${formatBytes(rootSize)})`);
+  renderTree(tree, '', lines, 0, maxDepth);
+
+  if (partial) {
+    lines.push('...');
+    lines.push('(_truncated: max entries reached)');
+  }
+
+  return lines.join('\n');
 }
 
 function renderTree(
   node: DirNode,
   prefix: string,
-  isRoot: boolean,
-  rootPath: string,
   lines: string[],
   depth: number,
   maxDepth: number,
-  getLoc: (absPath: string) => number,
 ): void {
   if (depth >= maxDepth) return;
 
@@ -156,21 +213,18 @@ function renderTree(
     const connector = isLast ? '└── ' : '├── ';
     const childPrefix = isLast ? '    ' : '│   ';
 
-    const fileCount = countFilesRecursive(dir);
-    const loc = countLocRecursive(dir, rootPath, getLoc);
     const entryMarker = isEntryPoint(name) ? ' *' : '';
-    lines.push(`${prefix}${connector}${name}/ (${fileCount} files, ${loc} LOC)${entryMarker}`);
+    lines.push(`${prefix}${connector}${name}/ (${dir.totalFiles} files, ${dir.totalLoc} LOC)${entryMarker}`);
 
-    renderTree(dir, prefix + childPrefix, false, rootPath, lines, depth + 1, maxDepth, getLoc);
+    renderTree(dir, prefix + childPrefix, lines, depth + 1, maxDepth);
   }
 
   for (let i = 0; i < Math.min(files.length, 50); i++) {
     const file = files[i]!;
     const isLast = i === Math.min(files.length, 50) - 1;
     const connector = isLast ? '└── ' : '├── ';
-    const loc = getLoc(file.path);
     const entryMarker = isEntryPoint(file.name) ? ' *' : '';
-    lines.push(`${prefix}${connector}${file.name} [${file.lang} ${formatBytes(file.size)} ${loc}L]${entryMarker}`);
+    lines.push(`${prefix}${connector}${file.name} [${file.lang} ${formatBytes(file.size)} ${file.loc}L]${entryMarker}`);
   }
 
   if (files.length > 50) {
@@ -178,55 +232,25 @@ function renderTree(
   }
 }
 
-function countFilesRecursive(node: DirNode): number {
-  let count = node.files.length;
-  for (const dir of node.dirs.values()) {
-    count += countFilesRecursive(dir);
-  }
-  return count;
-}
-
-function countLocRecursive(node: DirNode, rootPath: string, getLoc: (absPath: string) => number): number {
-  let loc = 0;
-  for (const file of node.files) {
-    loc += getLoc(file.path);
-  }
-  for (const dir of node.dirs.values()) {
-    loc += countLocRecursive(dir, rootPath, getLoc);
-  }
-  return loc;
-}
-
 function isEntryPoint(name: string): boolean {
-  const entryNames = ['index.ts', 'index.tsx', 'index.js', 'index.jsx',
+  const entryNames = [
+    'index.ts', 'index.tsx', 'index.js', 'index.jsx',
     'main.ts', 'main.tsx', 'main.js', 'app.ts', 'app.tsx',
     'server.ts', 'server.js', 'main.go', 'main.rs', 'main.py',
-    '__init__.py', 'lib.rs', 'mod.rs'];
+    '__init__.py', 'lib.rs', 'mod.rs',
+  ];
   return entryNames.includes(name);
-}
-
-// ─── JSON format ─────────────────────────────────────────────────
-function buildJsonTree(
-  entries: { path: string; relative: string; isDir: boolean; size: number; lang: string }[],
-  root: string,
-  maxDepth: number,
-  getLoc: (absPath: string) => number,
-): Record<string, unknown> {
-  const tree = buildTree(entries);
-  return nodeToJson(tree, root, 0, maxDepth, getLoc);
 }
 
 function nodeToJson(
   node: DirNode,
-  rootPath: string,
   depth: number,
   maxDepth: number,
-  getLoc: (absPath: string) => number,
 ): Record<string, unknown> {
   const children: Record<string, unknown> = {};
   if (depth < maxDepth) {
     for (const [name, dir] of node.dirs) {
-      children[name + '/'] = nodeToJson(dir, rootPath, depth + 1, maxDepth, getLoc);
+      children[name + '/'] = nodeToJson(dir, depth + 1, maxDepth);
     }
   }
   const files: Record<string, { lang: string; size: number; loc: number }> = {};
@@ -234,7 +258,7 @@ function nodeToJson(
     files[file.name] = {
       lang: file.lang,
       size: file.size,
-      loc: getLoc(file.path),
+      loc: file.loc,
     };
   }
   return { ...children, ...files };

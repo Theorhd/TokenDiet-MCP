@@ -2,7 +2,8 @@ import { statSync } from 'node:fs';
 import { resolveRoot } from '../core/paths.js';
 import { walk } from '../core/walker.js';
 import { workerPool } from '../parsers/worker-pool.js';
-import { readFileSafe } from '../core/utils.js';
+import { ENV, normalizeLang } from '../core/utils.js';
+import { markRootSynced } from '../core/sync.js';
 import type { CacheManager } from '../core/cache.js';
 
 interface PendingIndexItem {
@@ -11,8 +12,12 @@ interface PendingIndexItem {
   floorMtime: number;
   size: number;
   lang: string;
-  content: string;
 }
+
+const TREE_SITTER_LANGS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php',
+  'c', 'cpp', 'swift', 'kt', 'dart', 'zig', 'scala', 'ex',
+]);
 
 export async function refreshIndex(
   root: string | undefined,
@@ -21,60 +26,51 @@ export async function refreshIndex(
   const projectRoot = resolveRoot(root);
   const startTime = Date.now();
 
-  // Walk directory
   const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
   const validPaths = new Set<string>();
   const pendingItems: PendingIndexItem[] = [];
+  const treeSitterEnabled = !ENV.disableTreeSitter;
 
   for (const entry of result.entries) {
     if (entry.isDir) continue;
     validPaths.add(entry.relative);
 
-    let mtimeMs = Date.now();
-    try {
-      const st = statSync(entry.path);
-      mtimeMs = st.mtimeMs;
-    } catch {
-      // Fallback
+    // Reuse mtimeMs captured during walk() — avoids duplicate statSync syscalls!
+    let mtimeMs = entry.mtimeMs;
+    if (!mtimeMs) {
+      try {
+        mtimeMs = statSync(entry.path).mtimeMs;
+      } catch {
+        mtimeMs = Date.now();
+      }
     }
     const floorMtime = Math.floor(mtimeMs);
-    const treeSitterActive =
-      process.env.TOKENDIET_DISABLE_TREE_SITTER !== '1' &&
-      process.env.TOKENDIET_DISABLE_TREE_SITTER !== 'true' &&
-      ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php'].includes(entry.lang);
+    const canonicalLang = normalizeLang(entry.lang);
+    const requireFull = treeSitterEnabled && TREE_SITTER_LANGS.has(canonicalLang);
 
-    // Incremental indexing: skip reading and parsing if file is unmodified (and already at full precision when supported)
-    if (cache.isFileUnchanged(entry.relative, floorMtime, entry.size, treeSitterActive)) {
+    if (cache.isFileUnchanged(entry.relative, floorMtime, entry.size, requireFull)) {
       continue;
     }
-
-    const content = readFileSafe(entry.path);
-    if (!content) continue;
 
     pendingItems.push({
       relative: entry.relative,
       fullPath: entry.path,
       floorMtime,
       size: entry.size,
-      lang: entry.lang,
-      content,
+      lang: canonicalLang,
     });
   }
 
-  // Parse in parallel via worker pool if batch size is large enough
-  const parseTasks = pendingItems.map(item => ({
-    filePath: item.fullPath,
-    content: item.content,
-  }));
-
-  const parseResults = await workerPool.parseBatch(parseTasks);
-  const parseResultMap = new Map(parseResults.map(r => [r.filePath, r.parsed]));
+  // Pass ONLY file paths so workers read directly from disk in parallel (no full-repo RAM copy or IPC clone!)
+  const parseResults = await workerPool.parseFiles(pendingItems.map(item => item.fullPath));
+  const parseResultMap = new Map(parseResults.map(r => [r.filePath, r]));
 
   let reindexed = 0;
   cache.withTransaction(() => {
     for (const item of pendingItems) {
-      const parsed = parseResultMap.get(item.fullPath);
-      if (!parsed) continue;
+      const res = parseResultMap.get(item.fullPath);
+      if (!res) continue;
+      const parsed = res.parsed;
 
       cache.upsertFile(
         item.relative,
@@ -88,14 +84,19 @@ export async function refreshIndex(
         parsed.symbols,
         parsed.imports,
         parsed.purpose,
+        {
+          contentHash: res.contentHash,
+          reExports: parsed.reExports,
+          calls: parsed.calls,
+        },
       );
       reindexed++;
     }
   });
 
-  // Remove stale entries
   const removed = cache.removeStaleFiles(validPaths);
   cache.setIndexed();
+  markRootSynced(projectRoot);
 
   const elapsedMs = Date.now() - startTime;
   return { reindexed, removed, elapsedMs };

@@ -1,10 +1,20 @@
-export type InstallTarget = 'claude' | 'antigravity' | 'opencode';
+export type InstallTarget =
+  | 'claude'
+  | 'antigravity'
+  | 'opencode'
+  | 'cursor'
+  | 'windsurf'
+  | 'vscode'
+  | 'codex'
+  | 'cline'
+  | 'zed';
+
 export type InstallMode = 'npm' | 'github' | 'local';
 
 export interface InstallOptions {
   targets?: InstallTarget[];
   mode?: InstallMode;
-  packageVersion?: string; // e.g. "latest", "0.2.1"
+  packageVersion?: string; // e.g. "latest", "0.6.0"
   localDistPath?: string;
   githubRepo?: string;
   homeDir?: string;
@@ -12,6 +22,7 @@ export interface InstallOptions {
   backup?: boolean;
   silent?: boolean;
   skillContent?: string;
+  ruleContent?: string;
 }
 
 export interface TargetStatus {

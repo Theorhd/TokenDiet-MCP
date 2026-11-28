@@ -1,8 +1,6 @@
-import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { walk, detectLanguage, countLines } from '../core/walker.js';
+import { walk, countLines, type WalkResult } from '../core/walker.js';
 import { detectAll, parsePackageJson } from '../core/config-detector.js';
-import { resolveRoot, displayPath } from '../core/paths.js';
+import { resolveRoot } from '../core/paths.js';
 import type { ProjectSummary, LanguageStat, TopLevelDir } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
@@ -10,6 +8,7 @@ export async function getProjectSummary(
   root: string | undefined,
   cache: CacheManager,
   refresh: boolean = false,
+  preWalk?: WalkResult,
 ): Promise<ProjectSummary> {
   const projectRoot = resolveRoot(root);
 
@@ -17,8 +16,7 @@ export async function getProjectSummary(
     cache.clear();
   }
 
-  // Single walk for stats and structure
-  const fullWalk = walk(projectRoot, { maxDepth: 8, includeTests: true });
+  const fullWalk = preWalk ?? walk(projectRoot, { maxDepth: 8, includeTests: true });
 
   const topDirs: TopLevelDir[] = [];
   for (const entry of fullWalk.entries) {
@@ -39,8 +37,23 @@ export async function getProjectSummary(
   }
 
   const langStats = new Map<string, { files: number; loc: number }>();
+  const fileRelPaths: string[] = [];
+  const dirFileCounts = new Map<string, number>();
+  let totalFileCount = 0;
+  let indexedBytes = 0;
+
   for (const entry of fullWalk.entries) {
     if (entry.isDir) continue;
+    totalFileCount++;
+    indexedBytes += entry.size;
+    fileRelPaths.push(entry.relative);
+
+    const slashIdx = entry.relative.indexOf('/');
+    if (slashIdx > 0) {
+      const topName = entry.relative.slice(0, slashIdx + 1);
+      dirFileCounts.set(topName, (dirFileCounts.get(topName) ?? 0) + 1);
+    }
+
     const lang = entry.lang || 'other';
     const stat = langStats.get(lang) || { files: 0, loc: 0 };
     stat.files++;
@@ -59,15 +72,14 @@ export async function getProjectSummary(
     .map(([lang, s]) => ({ lang, files: s.files, loc: s.loc }))
     .sort((a, b) => b.files - a.files);
 
-  // Fill dir file counts
   for (const dir of topDirs) {
-    dir.fileCount = fullWalk.entries.filter(e => !e.isDir && e.relative.startsWith(dir.name)).length;
+    dir.fileCount = dirFileCounts.get(dir.name) ?? 0;
   }
 
-  // Detect tools and frameworks
+  // Detect tools and frameworks (now with real filePatterns matching via fileRelPaths!)
   const pkg = parsePackageJson(projectRoot);
   const deps = (pkg?.allDeps as Record<string, string>) ?? (pkg?.dependencies as Record<string, string>) ?? {};
-  const detected = detectAll(projectRoot, deps);
+  const detected = detectAll(projectRoot, deps, fileRelPaths);
 
   const rawWorkspaces = pkg?.workspaces;
   const workspaces: string[] = Array.isArray(rawWorkspaces)
@@ -76,7 +88,6 @@ export async function getProjectSummary(
       ? (rawWorkspaces as any).packages
       : [];
 
-  // Determine project kind
   let kind: ProjectSummary['kind'] = 'mixed';
   if (workspaces.length > 0) {
     kind = 'monorepo';
@@ -88,11 +99,10 @@ export async function getProjectSummary(
     kind = 'app';
   }
 
-  // Build tool
   const buildTool = detected.buildTools[0] ?? 'unknown';
-
-  // Name
   const name = (pkg?.name as string) ?? projectRoot.split('/').pop() ?? 'unknown';
+
+  const sortedDirs = [...topDirs].sort((a, b) => b.fileCount - a.fileCount);
 
   return {
     name,
@@ -102,19 +112,18 @@ export async function getProjectSummary(
     build: {
       tool: buildTool,
       packageManager: detected.packageManager,
-      hasLockfile: detected.packageManager !== 'unknown',
+      hasLockfile: detected.hasLockfile,
     },
     workspaces,
     stats: {
-      fileCount: fullWalk.entries.filter(e => !e.isDir).length,
+      fileCount: totalFileCount,
       skippedCount: fullWalk.skipped,
-      indexedBytes: fullWalk.entries.reduce((sum, e) => sum + e.size, 0),
-      dirsBySize: topDirs
-        .sort((a, b) => b.fileCount - a.fileCount)
+      indexedBytes,
+      dirsBySize: sortedDirs
         .slice(0, 10)
         .map(d => [d.name, d.fileCount] as [string, number]),
     },
-    topLevelStructure: topDirs.slice(0, 15),
+    topLevelStructure: sortedDirs.slice(0, 15),
     _partial: fullWalk.partial || undefined,
   };
 }

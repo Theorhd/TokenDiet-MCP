@@ -1,8 +1,9 @@
 import { resolve } from 'node:path';
 import { resolveRoot, displayPath, toPosix } from '../core/paths.js';
-import { walk } from '../core/walker.js';
+import { walk, SOURCE_LANGS } from '../core/walker.js';
 import { parseFile, treeSitterManager } from '../parsers/index.js';
-import { readFileSafe, extractPackageName, resolveImportPath, resolveImportTarget } from '../core/utils.js';
+import { readFileSafe, extractPackageName, resolveImportPath, resolveImportTarget, buildImportResolverContext } from '../core/utils.js';
+import { ensureFreshIndex } from '../core/sync.js';
 import type { ModuleGraph, GraphNode, GraphEdge } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
@@ -12,6 +13,16 @@ export interface ModuleGraphOptions {
   direction?: 'out' | 'in' | 'both';
   maxEdges?: number;
   aggregate?: boolean;
+  includeTests?: boolean;
+  includeOrphans?: boolean;
+}
+
+function isTestPath(p: string): boolean {
+  const norm = toPosix(p);
+  return norm.startsWith('test/') || norm.startsWith('tests/') || norm.startsWith('__tests__/') ||
+    /\/(?:tests?|__tests__|spec)\//.test(norm) ||
+    /\.(?:test|spec)\.\w+$/.test(norm) ||
+    /_test\.go$/.test(norm);
 }
 
 export async function getModuleGraph(
@@ -26,7 +37,12 @@ export async function getModuleGraph(
     direction = 'out',
     maxEdges = 200,
     aggregate = true,
+    includeTests = false,
+    includeOrphans = false,
   } = options;
+
+  await ensureFreshIndex(projectRoot, cache);
+  const resolverCtx = buildImportResolverContext(projectRoot);
 
   let allNodes: GraphNode[] = [];
   let allEdges: GraphEdge[] = [];
@@ -35,7 +51,6 @@ export async function getModuleGraph(
   const indexedAt = cache.getIndexedAt();
 
   if (indexedAt) {
-    // ── 1. Cache-first graph construction ──
     const files = cache.getAllFiles();
     const filesWithSymbols = new Map(cache.getFilesWithSymbols().map(f => [f.path, f]));
     const knownFiles = new Set<string>();
@@ -43,6 +58,8 @@ export async function getModuleGraph(
     for (const f of files) {
       const posixPath = toPosix(f.path);
       knownFiles.add(posixPath);
+      if (!includeTests && isTestPath(posixPath)) continue;
+      if (!includeOrphans && !SOURCE_LANGS.has(f.lang)) continue;
       allNodes.push({
         id: posixPath,
         lang: f.lang,
@@ -51,34 +68,33 @@ export async function getModuleGraph(
       });
     }
 
+    const activeNodeIds = new Set(allNodes.map(n => n.id));
     const cachedImports = cache.getImportGraph('');
     for (const imp of cachedImports) {
-      if (imp.isExternal) {
+      const fromPosix = toPosix(imp.from);
+      if (!includeTests && isTestPath(fromPosix)) continue;
+
+      // Always try resolving against internal aliases/monorepo/go.mod/crate:: even if marked isExternal
+      const resolvedTarget = resolveImportTarget(fromPosix, imp.to, knownFiles, resolverCtx);
+      if (resolvedTarget && activeNodeIds.has(resolvedTarget)) {
+        allEdges.push({
+          from: fromPosix,
+          to: resolvedTarget,
+          kind: 'import',
+          via: imp.names,
+        });
+      } else if (imp.isExternal) {
         const pkg = extractPackageName(imp.to);
         externalCounts[pkg] = (externalCounts[pkg] || 0) + 1;
-      } else {
-        const fromPosix = toPosix(imp.from);
-        const resolvedTarget = resolveImportTarget(fromPosix, imp.to, knownFiles);
-        if (resolvedTarget) {
-          allEdges.push({
-            from: fromPosix,
-            to: resolvedTarget,
-            kind: 'import',
-            via: imp.names,
-          });
-        }
       }
     }
   } else {
-    // ── 2. Fallback: walk and parse ──
-    try {
-      await treeSitterManager.init();
-    } catch {
-      // Non-fatal
-    }
-    const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
-    const sourceFiles = result.entries.filter(e => !e.isDir && ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php'].includes(e.lang));
+    const result = walk(projectRoot, { maxDepth: 8, includeTests });
+    const sourceFiles = result.entries.filter(e => !e.isDir && SOURCE_LANGS.has(e.lang));
     const knownFilesSet = new Set(sourceFiles.map(f => toPosix(f.relative)));
+    try {
+      await treeSitterManager.ensureLanguagesForFiles(sourceFiles.map(f => f.path));
+    } catch {}
 
     for (const file of sourceFiles) {
       const relPath = toPosix(file.relative);
@@ -94,13 +110,7 @@ export async function getModuleGraph(
       });
 
       for (const imp of parsed.imports) {
-        if (imp.isExternal) {
-          const pkg = extractPackageName(imp.from);
-          externalCounts[pkg] = (externalCounts[pkg] || 0) + 1;
-          continue;
-        }
-
-        const resolvedTarget = resolveImportTarget(relPath, imp.from, knownFilesSet);
+        const resolvedTarget = resolveImportTarget(relPath, imp.from, knownFilesSet, resolverCtx);
         if (resolvedTarget) {
           allEdges.push({
             from: relPath,
@@ -108,6 +118,9 @@ export async function getModuleGraph(
             kind: 'import',
             via: imp.names,
           });
+        } else if (imp.isExternal) {
+          const pkg = extractPackageName(imp.from);
+          externalCounts[pkg] = (externalCounts[pkg] || 0) + 1;
         } else {
           const candidates = resolveImportPath(file.path, imp.from);
           for (const candidate of candidates) {
@@ -126,7 +139,6 @@ export async function getModuleGraph(
     }
   }
 
-  // ── 3. Module & Depth / Direction filtering ──
   let filteredNodes = allNodes;
   let filteredEdges = allEdges;
 
@@ -134,7 +146,6 @@ export async function getModuleGraph(
     const targetModule = toPosix(displayPath(projectRoot, resolve(projectRoot, module))).replace(/\/$/, '');
     const activeNodes = new Set<string>();
 
-    // Find initial matching nodes
     for (const n of allNodes) {
       if (n.id === targetModule || n.id.startsWith(targetModule + '/')) {
         activeNodes.add(n.id);
@@ -143,36 +154,28 @@ export async function getModuleGraph(
 
     if (depth !== undefined && depth > 0) {
       const nodeQueue: Array<{ id: string; d: number }> = Array.from(activeNodes).map(id => ({ id, d: 0 }));
-
-      // Build adjacency maps
       const outAdj = new Map<string, string[]>();
       const inAdj = new Map<string, string[]>();
       for (const e of allEdges) {
         if (!outAdj.has(e.from)) outAdj.set(e.from, []);
         outAdj.get(e.from)!.push(e.to);
-
         if (!inAdj.has(e.to)) inAdj.set(e.to, []);
         inAdj.get(e.to)!.push(e.from);
       }
 
-      // Traverse up to depth
       while (nodeQueue.length > 0) {
         const { id, d } = nodeQueue.shift()!;
         if (d >= depth) continue;
-
         if (direction === 'out' || direction === 'both') {
-          const nextOut = outAdj.get(id) || [];
-          for (const next of nextOut) {
+          for (const next of outAdj.get(id) || []) {
             if (!activeNodes.has(next)) {
               activeNodes.add(next);
               nodeQueue.push({ id: next, d: d + 1 });
             }
           }
         }
-
         if (direction === 'in' || direction === 'both') {
-          const nextIn = inAdj.get(id) || [];
-          for (const next of nextIn) {
+          for (const next of inAdj.get(id) || []) {
             if (!activeNodes.has(next)) {
               activeNodes.add(next);
               nodeQueue.push({ id: next, d: d + 1 });
@@ -186,7 +189,6 @@ export async function getModuleGraph(
     filteredEdges = allEdges.filter(e => activeNodes.has(e.from) && activeNodes.has(e.to));
   }
 
-  // ── 4. Find hubs ──
   const inDegree = new Map<string, number>();
   for (const edge of filteredEdges) {
     inDegree.set(edge.to, (inDegree.get(edge.to) || 0) + 1);
@@ -196,10 +198,8 @@ export async function getModuleGraph(
     .slice(0, 10)
     .map(([id]) => id);
 
-  // ── 5. Exact cycle detection via Tarjan's SCC in O(V + E) ──
   const cycles = findCyclesTarjan(filteredNodes.map(n => n.id), filteredEdges);
 
-  // ── 6. Aggregate by directory if requested ──
   if (aggregate && !module) {
     const aggNodes = aggregateNodes(filteredNodes);
     const aggEdges = aggregateEdges(filteredEdges);
@@ -237,7 +237,6 @@ export async function getModuleGraph(
   };
 }
 
-/** Aggregate node IDs intelligently at subfolder level (e.g. src/core/* instead of src/*) */
 function aggregateNodeId(id: string): string {
   const parts = toPosix(id).split('/');
   if (parts.length <= 1) return id;
@@ -286,7 +285,6 @@ function aggregateEdges(edges: GraphEdge[]): GraphEdge[] {
   return Array.from(edgeMap.values());
 }
 
-/** Tarjan's Strongly Connected Components algorithm for O(V + E) cycle detection */
 function findCyclesTarjan(nodeIds: string[], edges: GraphEdge[]): string[][] {
   const adj = new Map<string, string[]>();
   for (const id of nodeIds) adj.set(id, []);
@@ -308,8 +306,7 @@ function findCyclesTarjan(nodeIds: string[], edges: GraphEdge[]): string[][] {
     stack.push(node);
     onStack.add(node);
 
-    const neighbors = adj.get(node) || [];
-    for (const next of neighbors) {
+    for (const next of adj.get(node) || []) {
       if (!indices.has(next)) {
         strongConnect(next);
         lowlinks.set(node, Math.min(lowlinks.get(node)!, lowlinks.get(next)!));

@@ -3,6 +3,55 @@ import { homedir } from 'node:os';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
+const ALLOWED_ENV_TEMPLATES = new Set([
+  '.env.example',
+  '.env.template',
+  '.env.sample',
+  '.env.schema',
+  '.env.defaults',
+]);
+
+const SENSITIVE_BASENAMES = new Set([
+  '.env',
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.htpasswd',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  'credentials.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+  'master.key',
+]);
+
+const SENSITIVE_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+]);
+
+/** Detect sensitive credential/secret files that must not be leaked into LLM context */
+export function isSensitiveFile(filePath: string): boolean {
+  const b = basename(filePath).toLowerCase();
+  if (ALLOWED_ENV_TEMPLATES.has(b)) return false;
+  if (SENSITIVE_BASENAMES.has(b)) return true;
+  if (b.startsWith('.env.')) return true;
+  if (/^service[-_]?account.*\.json$/i.test(b)) return true;
+  if (/^secrets?\./i.test(b) && !b.endsWith('.example') && !b.endsWith('.template')) return true;
+  for (const ext of SENSITIVE_EXTENSIONS) {
+    if (b.endsWith(ext)) return true;
+  }
+  return false;
+}
+
 /** Expand tilde ~ in path */
 export function expandHome(filePath: string): string {
   if (!filePath) return filePath;
@@ -74,13 +123,20 @@ export function isPathInside(root: string, targetPath: string): boolean {
   }
 }
 
-/** Resolve a target path securely within root, throwing if path traversal is attempted */
-export function resolveSecurePath(root: string, targetPath: string): string {
+/** Resolve a target path securely within root, throwing if path traversal or sensitive secret file access is attempted */
+export function resolveSecurePath(
+  root: string,
+  targetPath: string,
+  options: { allowSensitive?: boolean } = {},
+): string {
   const resolvedRoot = resolveRoot(root);
   const resolvedTarget = resolve(resolvedRoot, expandHome(targetPath));
   const rel = relative(resolvedRoot, resolvedTarget);
   if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
     throw new Error(`Access denied: path '${targetPath}' escapes project root`);
+  }
+  if (!options.allowSensitive && isSensitiveFile(resolvedTarget)) {
+    throw new Error(`Access denied: '${targetPath}' is a sensitive credential/secret file`);
   }
   try {
     if (existsSync(resolvedTarget)) {
@@ -88,6 +144,9 @@ export function resolveSecurePath(root: string, targetPath: string): string {
       const realRel = relative(resolvedRoot, realTarget);
       if (realRel === '..' || realRel.startsWith('..' + sep) || isAbsolute(realRel)) {
         throw new Error(`Access denied: symlink path '${targetPath}' escapes project root`);
+      }
+      if (!options.allowSensitive && isSensitiveFile(realTarget)) {
+        throw new Error(`Access denied: symlink '${targetPath}' points to a sensitive credential/secret file`);
       }
     }
   } catch (err: any) {

@@ -1,7 +1,8 @@
-import { resolveRoot, displayPath, toPosix } from '../core/paths.js';
-import { walk } from '../core/walker.js';
-import { parseFile } from '../parsers/index.js';
+import { resolveRoot, toPosix } from '../core/paths.js';
+import { walk, SOURCE_LANGS } from '../core/walker.js';
+import { parseFile, treeSitterManager } from '../parsers/index.js';
 import { readFileSafe } from '../core/utils.js';
+import { ensureFreshIndex } from '../core/sync.js';
 import type { SearchOutput, SearchResult, SymbolKind } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
@@ -11,6 +12,7 @@ export interface SearchSymbolsOptions {
   language?: string;
   filePattern?: string;
   limit?: number;
+  offset?: number;
 }
 
 export async function searchSymbols(
@@ -25,21 +27,36 @@ export async function searchSymbols(
     language,
     filePattern,
     limit = 30,
+    offset = 0,
   } = options;
+
+  await ensureFreshIndex(projectRoot, cache);
+
+  // Support optional `*` glob wildcards in query (e.g. `get*` -> prefix match)
+  const hasGlob = query.includes('*');
+  const cleanQuery = hasGlob ? query.replace(/\*+/g, '') : query;
+  const queryGlobRegex = hasGlob
+    ? new RegExp('^' + query.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i')
+    : null;
 
   const isIndexed = !!cache.getIndexedAt();
 
   if (isIndexed) {
-    const cachedResults = cache.searchSymbols(query, kind, limit * 10, filePattern);
+    const cachedResults = cache.searchSymbols(cleanQuery, kind, (limit + offset) * 5, filePattern);
     let matches: SearchResult[] = cachedResults.map(r => ({
       name: r.name,
       kind: r.kind as SymbolKind,
       file: toPosix(r.file),
       line: r.line,
+      parentSymbol: r.parentSymbol,
       signature: r.signature,
+      doc: r.doc || undefined,
     }));
 
-    // Filter language
+    if (queryGlobRegex) {
+      matches = matches.filter(m => queryGlobRegex.test(m.name));
+    }
+
     if (language) {
       matches = matches.filter(m => {
         const ext = m.file.split('.').pop()?.toLowerCase();
@@ -47,15 +64,13 @@ export async function searchSymbols(
       });
     }
 
-    // Filter filePattern
     if (filePattern) {
       const regexPattern = '^' + toPosix(filePattern).replace(/\*\*/g, '___DOUBLESTAR___').replace(/\*/g, '[^/]*').replace(/___DOUBLESTAR___/g, '.*') + '$';
       const pattern = new RegExp(regexPattern, 'i');
       matches = matches.filter(m => pattern.test(m.file));
     }
 
-    // Rank results: exact match > prefix match > substring match
-    const qLower = query.toLowerCase();
+    const qLower = cleanQuery.toLowerCase();
     matches.sort((a, b) => {
       const aName = a.name.toLowerCase();
       const bName = b.name.toLowerCase();
@@ -67,21 +82,26 @@ export async function searchSymbols(
     });
 
     const totalMatches = matches.length;
+    const paged = matches.slice(offset, offset + limit);
+    const remaining = Math.max(0, totalMatches - (offset + paged.length));
+
     return {
-      matches: matches.slice(0, limit),
+      matches: paged,
       totalMatches,
-      truncated: totalMatches > limit ? totalMatches - limit : 0,
+      truncated: remaining,
+      nextOffset: remaining > 0 ? offset + paged.length : undefined,
     };
   }
 
-  // Fallback only when database is NOT indexed yet
+  // Fallback only when database is NOT indexed yet (e.g. mock cache)
   const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
-  const sourceFiles = result.entries.filter(e =>
-    !e.isDir && ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'rb', 'cs', 'php'].includes(e.lang),
-  );
+  const sourceFiles = result.entries.filter(e => !e.isDir && SOURCE_LANGS.has(e.lang));
+  try {
+    await treeSitterManager.ensureLanguagesForFiles(sourceFiles.map(f => f.path));
+  } catch {}
 
   const allMatches: SearchResult[] = [];
-  const queryLower = query.toLowerCase();
+  const queryLower = cleanQuery.toLowerCase();
 
   for (const file of sourceFiles) {
     if (language && !isLanguageMatch(file.lang, language)) continue;
@@ -97,22 +117,26 @@ export async function searchSymbols(
     const parsed = parseFile(file.path, content);
 
     for (const sym of parsed.symbols) {
-      if (sym.name.toLowerCase().includes(queryLower)) {
+      const matched = queryGlobRegex
+        ? queryGlobRegex.test(sym.name)
+        : sym.name.toLowerCase().includes(queryLower);
+      if (matched) {
         if (kind && kind !== 'all' && sym.kind !== kind) continue;
         allMatches.push({
           name: sym.name,
           kind: sym.kind,
           file: toPosix(file.relative),
           line: sym.line,
+          parentSymbol: sym.parentSymbol,
           signature: sym.signature,
+          doc: sym.doc || undefined,
         });
       }
     }
 
-    if (allMatches.length >= limit * 3) break;
+    if (allMatches.length >= (limit + offset) * 3) break;
   }
 
-  // Rank matches
   allMatches.sort((a, b) => {
     const aName = a.name.toLowerCase();
     const bName = b.name.toLowerCase();
@@ -124,9 +148,15 @@ export async function searchSymbols(
   });
 
   const totalMatches = allMatches.length;
-  const matches = allMatches.slice(0, limit);
+  const paged = allMatches.slice(offset, offset + limit);
+  const remaining = Math.max(0, totalMatches - (offset + paged.length));
 
-  return { matches, totalMatches, truncated: totalMatches > limit ? totalMatches - limit : 0 };
+  return {
+    matches: paged,
+    totalMatches,
+    truncated: remaining,
+    nextOffset: remaining > 0 ? offset + paged.length : undefined,
+  };
 }
 
 function isLanguageMatch(ext: string, lang: string): boolean {
@@ -140,6 +170,12 @@ function isLanguageMatch(ext: string, lang: string): boolean {
     c_sharp: ['cs'],
     ruby: ['rb', 'erb'],
     php: ['php'],
+    c: ['c', 'h'],
+    cpp: ['cpp', 'cc', 'cxx', 'hpp'],
+    swift: ['swift'],
+    kotlin: ['kt', 'kts'],
+    dart: ['dart'],
+    zig: ['zig'],
   };
   return (map[lang] ?? [lang]).includes(ext);
 }

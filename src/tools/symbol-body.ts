@@ -1,14 +1,35 @@
+import { statSync } from 'node:fs';
 import { resolveRoot, displayPath, resolveSecurePath } from '../core/paths.js';
 import { readFileSafe } from '../core/utils.js';
-import { parseFile } from '../parsers/index.js';
-import { treeSitterManager } from '../parsers/treesitter.js';
-import type { SymbolBodyOutput } from '../types/index.js';
+import { parseFileAsync } from '../parsers/index.js';
+import type { SymbolBodyOutput, SymbolInfo } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
 export interface SymbolBodyOptions {
   path: string;
   symbol: string;
   maxLines?: number;
+  lineNumbers?: boolean;
+}
+
+function matchSymbol(symbols: SymbolInfo[], targetName: string): SymbolInfo | undefined {
+  // 1. Qualified match: `ClassName.methodName` or `Struct::methodName`
+  const sepMatch = targetName.match(/^([^.:]+)(?:\.|::)(.+)$/);
+  if (sepMatch) {
+    const [, parent, name] = sepMatch;
+    const exactQual = symbols.find(s => s.parentSymbol === parent && s.name === name);
+    if (exactQual) return exactQual;
+  }
+
+  // 2. Exact unqualified match (prefer top-level before nested method)
+  const topExact = symbols.find(s => s.name === targetName && !s.parentSymbol);
+  if (topExact) return topExact;
+
+  const anyExact = symbols.find(s => s.name === targetName);
+  if (anyExact) return anyExact;
+
+  // 3. Suffix fallback (e.g. Go/Rust formatted names)
+  return symbols.find(s => s.name.endsWith(`.${targetName}`) || s.name.endsWith(`::${targetName}`));
 }
 
 export async function getSymbolBody(
@@ -18,33 +39,46 @@ export async function getSymbolBody(
 ): Promise<SymbolBodyOutput> {
   const projectRoot = resolveRoot(root);
   const filePath = resolveSecurePath(projectRoot, options.path);
-  const { symbol: targetName, maxLines = 150 } = options;
+  const { symbol: targetName, maxLines = 150, lineNumbers = false } = options;
 
   const content = readFileSafe(filePath);
   if (content === null) {
     throw new Error(`File not found: ${filePath}`);
   }
 
+  const relPath = displayPath(projectRoot, filePath);
+  const lines = content.split('\n');
+
+  // Cache-first symbol lookup (avoids re-parsing unchanged files!)
+  let symbols: SymbolInfo[] | null = null;
   try {
-    await treeSitterManager.init();
+    const st = statSync(filePath);
+    if (cache && typeof cache.isFileUnchanged === 'function' && cache.isFileUnchanged(relPath, Math.floor(st.mtimeMs), st.size)) {
+      const cached = cache.getFileOverview(relPath);
+      if (cached && cached.symbols.length > 0) {
+        symbols = cached.symbols;
+      }
+    }
   } catch {
-    // Fallback to regex
+    // Fallback to parse
   }
 
-  const lines = content.split('\n');
-  const parsed = parseFile(filePath, content);
-  const targetSym = parsed.symbols.find(s => s.name === targetName || s.name.endsWith(`.${targetName}`) || s.name.endsWith(`::${targetName}`));
+  if (!symbols) {
+    const parsed = await parseFileAsync(filePath, content);
+    symbols = parsed.symbols;
+  }
 
+  const targetSym = matchSymbol(symbols, targetName);
   if (!targetSym) {
     throw new Error(`Symbol '${targetName}' not found in ${options.path}`);
   }
 
-  const startLineIdx = targetSym.line - 1; // 0-indexed
+  const startLineIdx = targetSym.line - 1;
   const isPython = filePath.endsWith('.py') || filePath.endsWith('.pyi');
 
-  let endLineIdx = startLineIdx;
+  let endLineIdx = startLineIdx + 1;
 
-  if (targetSym.endLine && targetSym.endLine > targetSym.line) {
+  if (targetSym.endLine !== undefined && targetSym.endLine >= targetSym.line) {
     endLineIdx = Math.min(lines.length, targetSym.endLine);
   } else if (isPython) {
     const startIndent = lines[startLineIdx]?.search(/\S/) ?? 0;
@@ -57,21 +91,16 @@ export async function getSymbolBody(
         continue;
       }
       const indent = line.search(/\S/);
-      if (indent <= startIndent) {
-        break;
-      }
+      if (indent <= startIndent) break;
       endLineIdx = i + 1;
     }
   } else {
-    // Brace-counting for TS, JS, Go, Rust, etc.
     let braceCount = 0;
     let started = false;
     for (let i = startLineIdx; i < lines.length; i++) {
       let line = lines[i] ?? '';
       const commentIdx = line.indexOf('//');
-      if (commentIdx !== -1) {
-        line = line.slice(0, commentIdx);
-      }
+      if (commentIdx !== -1) line = line.slice(0, commentIdx);
       for (let c = 0; c < line.length; c++) {
         const char = line[c];
         if (char === '{') {
@@ -90,6 +119,9 @@ export async function getSymbolBody(
         break;
       }
       endLineIdx = i + 1;
+      if (!started && line.trim().endsWith(';')) {
+        break;
+      }
     }
   }
 
@@ -97,8 +129,11 @@ export async function getSymbolBody(
   let docStartLineIdx = startLineIdx;
   for (let i = startLineIdx - 1; i >= Math.max(0, startLineIdx - 15); i--) {
     const prevLine = (lines[i] ?? '').trim();
-    if (prevLine.startsWith('*') || prevLine.startsWith('/**') || prevLine.startsWith('*/') ||
-        prevLine.startsWith('//') || prevLine.startsWith('///') || prevLine.startsWith('#')) {
+    if (
+      prevLine.startsWith('*') || prevLine.startsWith('/**') || prevLine.startsWith('*/') ||
+      prevLine.startsWith('//') || prevLine.startsWith('///') || prevLine.startsWith('#') ||
+      prevLine.startsWith('@')
+    ) {
       docStartLineIdx = i;
     } else {
       break;
@@ -106,18 +141,25 @@ export async function getSymbolBody(
   }
 
   const selectedLines = lines.slice(docStartLineIdx, endLineIdx);
+  const formatLine = (l: string, idx: number) => (lineNumbers ? `${docStartLineIdx + idx + 1}: ${l}` : l);
+
   let truncated: string | undefined;
-  let bodyText = selectedLines.join('\n');
+  let bodyText: string;
 
   if (selectedLines.length > maxLines) {
-    bodyText = selectedLines.slice(0, maxLines).join('\n') + `\n// ... [truncated: ${selectedLines.length - maxLines} lines omitted]`;
+    bodyText =
+      selectedLines.slice(0, maxLines).map(formatLine).join('\n') +
+      `\n// ... [truncated: ${selectedLines.length - maxLines} lines omitted]`;
     truncated = `Body truncated at ${maxLines} lines (total: ${selectedLines.length})`;
+  } else {
+    bodyText = selectedLines.map(formatLine).join('\n');
   }
 
   return {
-    file: displayPath(projectRoot, filePath),
+    file: relPath,
     symbol: targetSym.name,
     kind: targetSym.kind,
+    parentSymbol: targetSym.parentSymbol,
     line: docStartLineIdx + 1,
     endLine: endLineIdx,
     signature: targetSym.signature,

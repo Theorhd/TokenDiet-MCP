@@ -1,13 +1,15 @@
-import { openSync, readSync, closeSync, statSync, readdirSync, realpathSync } from 'node:fs';
+import { openSync, readSync, closeSync, statSync, readdirSync, realpathSync, Dirent } from 'node:fs';
 import { join, relative, basename } from 'node:path';
 import ignore from 'ignore';
-import { toPosix } from './paths.js';
+import { toPosix, isSensitiveFile } from './paths.js';
+import { ENV } from './utils.js';
 
 // ─── Always-skip patterns ───────────────────────────────────────
 const ALWAYS_SKIP = new Set([
   '.git', 'node_modules', 'dist', 'build', 'out', '.next', '.nuxt',
   'target', 'vendor', '.venv', 'venv', '__pycache__', '.tox',
   'coverage', '.nyc_output', '.cache', '.turbo', '.parcel-cache',
+  '.svelte-kit', '.astro', '.gradle', '.idea', '.vscode',
 ]);
 
 const ALLOWED_DOT_NAMES = new Set([
@@ -34,7 +36,8 @@ export function detectLanguage(filePath: string): string {
   const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
   const multi = filePath.split('.').slice(-2).join('.').toLowerCase();
   const map: Record<string, string> = {
-    ts: 'ts', tsx: 'tsx', js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js',
+    ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx',
+    js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js',
     py: 'py', pyi: 'py',
     go: 'go',
     rs: 'rs',
@@ -42,6 +45,20 @@ export function detectLanguage(filePath: string): string {
     rb: 'rb', erb: 'rb',
     cs: 'cs',
     php: 'php',
+    c: 'c', h: 'c',
+    cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', hh: 'cpp',
+    swift: 'swift',
+    kt: 'kt', kts: 'kt',
+    dart: 'dart',
+    zig: 'zig',
+    scala: 'scala',
+    ex: 'ex', exs: 'ex',
+    vue: 'vue',
+    svelte: 'svelte',
+    prisma: 'prisma',
+    tf: 'tf', tfvars: 'tf', hcl: 'tf',
+    sol: 'sol',
+    lua: 'lua',
     css: 'css', scss: 'scss', less: 'less',
     html: 'html', htm: 'html',
     json: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
@@ -56,20 +73,20 @@ export function detectLanguage(filePath: string): string {
   return map[multi] ?? map[ext] ?? 'other';
 }
 
-/** Check if a file should be skipped based on extension */
+/** Check if a file should be skipped based on extension, lockfile, or secret sensitivity */
 export function shouldSkipFile(filePath: string): boolean {
   const name = basename(filePath);
+  if (isSensitiveFile(name)) return true;
+
   for (const skip of SKIP_EXTENSIONS) {
     if (name.endsWith(skip)) return true;
   }
-  // Skip lockfiles
   if (name === 'package-lock.json' || name === 'yarn.lock' ||
       name === 'pnpm-lock.yaml' || name === 'Cargo.lock' ||
       name === 'Gemfile.lock' || name === 'poetry.lock' ||
-      name === 'Pipfile.lock') {
+      name === 'Pipfile.lock' || name === 'bun.lockb' || name === 'bun.lock') {
     return true;
   }
-  // Skip minified
   if (name.includes('.min.') && (name.endsWith('.js') || name.endsWith('.css'))) return true;
   return false;
 }
@@ -100,12 +117,13 @@ export interface WalkEntry {
   relative: string;   // relative to root in POSIX /
   isDir: boolean;
   size: number;       // 0 for dirs
+  mtimeMs?: number;   // avoids redundant statSync in refreshIndex
   lang: string;
 }
 
 export interface WalkOptions {
   maxDepth?: number;       // default 8
-  maxFiles?: number;       // default 20000
+  maxFiles?: number;       // default ENV.maxFiles (20000)
   includeTests?: boolean;
   dirsOnly?: boolean;
 }
@@ -116,11 +134,18 @@ export interface WalkResult {
   partial: boolean;
 }
 
+/** Canonical set of recognized source/schema language codes */
+export const SOURCE_LANGS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php',
+  'c', 'cpp', 'swift', 'kt', 'dart', 'zig', 'scala', 'ex', 'vue', 'svelte',
+  'prisma', 'sql', 'graphql', 'proto', 'tf', 'sol', 'lua',
+]);
+
 // ─── Walk implementation ────────────────────────────────────────
 export function walk(root: string, options: WalkOptions = {}): WalkResult {
   const {
     maxDepth = 8,
-    maxFiles = 20000,
+    maxFiles = ENV.maxFiles,
     includeTests = true,
     dirsOnly = false,
   } = options;
@@ -136,15 +161,13 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
     // Ignore error getting root realpath
   }
 
-  // Stack of gitignore instances: root-level → current dir
   const igStack: ignore.Ignore[] = [];
   const rootIg = loadGitignore(root);
   if (rootIg) igStack.push(rootIg);
 
-  function shouldIgnore(relPath: string): boolean {
-    const name = relPath.split('/').pop() ?? relPath;
+  function shouldIgnore(relPath: string, name: string): boolean {
     if (ALWAYS_SKIP.has(name)) return true;
-    if (name.startsWith('.') && !ALLOWED_DOT_NAMES.has(name)) return true; // hidden files/dirs unless allowed
+    if (name.startsWith('.') && !ALLOWED_DOT_NAMES.has(name)) return true;
     for (const ig of igStack) {
       if (ig.ignores(relPath)) return true;
     }
@@ -158,40 +181,48 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
       return false;
     }
 
-    let contents: string[];
+    let dirents: Dirent[];
     try {
-      contents = readdirSync(currentDir);
+      dirents = readdirSync(currentDir, { withFileTypes: true });
     } catch {
       skipped++;
       return true;
     }
 
-    for (const name of contents.sort()) {
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const dirent of dirents) {
       if (entries.length >= maxFiles) {
         partial = true;
         return false;
       }
 
+      const name = dirent.name;
       const fullPath = join(currentDir, name);
       const relPath = toPosix(relative(root, fullPath));
 
-      let isDir = false;
+      // Check ignore rules BEFORE statSync to save syscalls on node_modules/.git/etc.
+      if (shouldIgnore(relPath, name)) {
+        skipped++;
+        continue;
+      }
+
+      let isDir = dirent.isDirectory();
       let size = 0;
-      try {
-        const st = statSync(fullPath);
-        isDir = st.isDirectory();
-        size = st.size;
-      } catch {
-        skipped++;
-        continue;
+      let mtimeMs = 0;
+
+      if (dirent.isSymbolicLink() || (!isDir && !dirsOnly)) {
+        try {
+          const st = statSync(fullPath);
+          isDir = st.isDirectory();
+          size = isDir ? 0 : st.size;
+          mtimeMs = st.mtimeMs;
+        } catch {
+          skipped++;
+          continue;
+        }
       }
 
-      if (shouldIgnore(relPath)) {
-        skipped++;
-        continue;
-      }
-
-      // Handle symlinks and cycle prevention
       if (isDir) {
         let dirRealPath = fullPath;
         try {
@@ -203,13 +234,12 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
 
         if (visitedRealPaths.has(dirRealPath)) {
           skipped++;
-          continue; // Prevent infinite cycle
+          continue;
         }
         visitedRealPaths.add(dirRealPath);
 
-        entries.push({ path: fullPath, relative: relPath, isDir: true, size: 0, lang: '' });
+        entries.push({ path: fullPath, relative: relPath, isDir: true, size: 0, mtimeMs: 0, lang: '' });
 
-        // Load any .gitignore at this level
         const dirIg = loadGitignore(fullPath);
         if (dirIg) igStack.push(dirIg);
 
@@ -222,11 +252,12 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
           continue;
         }
 
-        // Skip test files if not including
         const firstSeg = relPath.split('/')[0];
         if (!includeTests && (
           name.includes('.test.') ||
           name.includes('.spec.') ||
+          name.endsWith('_test.go') ||
+          name.startsWith('test_') && name.endsWith('.py') ||
           relPath.includes('/test/') ||
           relPath.includes('/tests/') ||
           relPath.includes('/__tests__/') ||
@@ -243,6 +274,7 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
           relative: relPath,
           isDir: false,
           size,
+          mtimeMs,
           lang: detectLanguage(name),
         });
       }
@@ -255,7 +287,7 @@ export function walk(root: string, options: WalkOptions = {}): WalkResult {
   return { entries, skipped, partial };
 }
 
-/** Count lines in a file quickly via 64KB chunk streaming without large memory allocations */
+/** Count lines in a file quickly via 64KB chunk streaming */
 export function countLines(filePath: string): number {
   let fd: number | null = null;
   try {
@@ -286,13 +318,11 @@ export function countLines(filePath: string): number {
   }
 }
 
-/** Get file count for a directory entry */
 export function countFilesInDir(entries: WalkEntry[], dirRelative: string): number {
   const normDir = toPosix(dirRelative);
   return entries.filter(e => !e.isDir && e.relative.startsWith(normDir + '/')).length;
 }
 
-/** Get total LOC for files in a directory */
 export function countLocInDir(entries: WalkEntry[], dirRelative: string): number {
   const normDir = toPosix(dirRelative);
   return entries

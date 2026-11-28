@@ -108,6 +108,6 @@ describe('CacheManager', () => {
   });
 
   it('manages PRAGMA user_version and supports non-destructive schema migrations', () => {
-    expect(cache.getSchemaVersion()).toBe(2);
+    expect(cache.getSchemaVersion()).toBe(3);
   });
 });

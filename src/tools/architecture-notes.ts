@@ -1,4 +1,4 @@
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveRoot } from '../core/paths.js';
 import { readFileSafe, truncate } from '../core/utils.js';
@@ -8,6 +8,43 @@ import type { CacheManager } from '../core/cache.js';
 export interface ArchitectureNotesOptions {
   maxWords?: number;
 }
+
+/** Explicit [cleanLabel, regex] pairs — prevents raw regex syntax leaking into keyConcepts! */
+const CONCEPT_PATTERNS: Array<[string, RegExp]> = [
+  ['MVC', /\bMVC\b/],
+  ['REST', /\bREST\b/],
+  ['GraphQL', /\bGraphQL\b/],
+  ['CQRS', /\bCQRS\b/],
+  ['Event Sourcing', /\bEvent[- ]?Sourcing\b/i],
+  ['Microservices', /\bMicroservices?\b/i],
+  ['Monolith', /\bMonolith(?:ic)?\b/i],
+  ['Hexagonal', /\bHexagonal\b/i],
+  ['Clean Architecture', /\bClean\s+Architecture\b/i],
+  ['DDD', /\bDDD\b|\bDomain[- ]Driven\b/i],
+  ['Event-Driven', /\bEvent[- ]Driven\b/i],
+  ['Serverless', /\bServerless\b/i],
+  ['MCP', /\bMCP\b|\bModel Context Protocol\b/],
+  ['Tree-Sitter', /\bTree[- ]?Sitter\b/i],
+  ['SQLite', /\bSQLite\b/i],
+  ['Kubernetes', /\bKubernetes\b/i],
+  ['Docker', /\bDocker\b/i],
+  ['CI/CD', /\bCI\/CD\b/],
+  ['TDD', /\bTDD\b/],
+  ['BDD', /\bBDD\b/],
+  ['PostgreSQL', /\bPostgreSQL\b/i],
+  ['MySQL', /\bMySQL\b/i],
+  ['MongoDB', /\bMongoDB\b/i],
+  ['Redis', /\bRedis\b/i],
+  ['React', /\bReact\b/],
+  ['Vue', /\bVue\b/],
+  ['Angular', /\bAngular\b/],
+  ['Svelte', /\bSvelte\b/],
+  ['Node.js', /\bNode\.js\b/],
+  ['Deno', /\bDeno\b/],
+  ['Python', /\bPython\b/],
+  ['Rust', /\bRust\b/],
+  ['Go', /\bGo\b/],
+];
 
 export async function getArchitectureNotes(
   root: string | undefined,
@@ -20,34 +57,38 @@ export async function getArchitectureNotes(
   const archSources: string[] = [];
   const knownPaths = [
     'ARCHITECTURE.md', 'ARCHITECTURE.txt',
+    'DESIGN.md', 'SPEC.md', 'PRD.md',
+    'CLAUDE.md', 'AGENTS.md',
     'docs/architecture.md', 'docs/architecture/',
     'docs/adr/', 'design/', 'docs/design/',
+    'docs/README.md',
     'CONTRIBUTING.md',
   ];
 
-  for (const path of knownPaths) {
-    const fullPath = join(projectRoot, path);
+  for (const p of knownPaths) {
+    const fullPath = join(projectRoot, p);
     if (existsSync(fullPath)) {
-      if (fullPath.endsWith('/')) {
+      if (p.endsWith('/')) {
         try {
-          const files = readdirSync(fullPath);
+          const files = readdirSync(fullPath).sort();
           for (const file of files) {
             if (file.endsWith('.md') || file.endsWith('.txt')) {
-              archSources.push(join(path, file));
+              archSources.push(join(p, file));
             }
           }
         } catch { /* skip */ }
       } else {
-        archSources.push(path);
+        archSources.push(p);
       }
     }
   }
 
-  // If no architecture docs found, try README
   if (archSources.length === 0) {
-    const readmePath = join(projectRoot, 'README.md');
-    if (existsSync(readmePath)) {
-      archSources.push('README.md');
+    for (const fallback of ['README.md', 'README.rst']) {
+      if (existsSync(join(projectRoot, fallback))) {
+        archSources.push(fallback);
+        break;
+      }
     }
   }
 
@@ -60,7 +101,6 @@ export async function getArchitectureNotes(
     const content = readFileSafe(fullPath);
     if (!content) continue;
 
-    // Extract headings
     const hMatch = content.match(/^#{1,3}\s+(.+)$/gm);
     if (hMatch) {
       for (const h of hMatch) {
@@ -69,33 +109,16 @@ export async function getArchitectureNotes(
       }
     }
 
-    // Count words
     const words = content.split(/\s+/).length;
 
-    // Find key concepts (capitalized phrases, architecture patterns)
-    const conceptPatterns = [
-      /\bMVC\b/g, /\bREST\b/g, /\bGraphQL\b/g, /\bCQRS\b/g,
-      /\bEvent.?Sourcing\b/g, /\bMicroservices?\b/g, /\bMonolith(?:ic)?\b/g,
-      /\bHexagonal\b/g, /\bClean\s+Architecture\b/g, /\bDDD\b/g,
-      /\bEvent.?Driven\b/g, /\bDomain.?Driven\b/g, /\bServerless\b/g,
-      /\bKubernetes\b/g, /\bDocker\b/g, /\bCI\/CD\b/g,
-      /\bTDD\b/g, /\bBDD\b/g, /\bAgile\b/g,
-      /\bPostgreSQL\b/g, /\bMySQL\b/g, /\bMongoDB\b/g, /\bRedis\b/g,
-      /\bReact\b/g, /\bVue\b/g, /\bAngular\b/g, /\bSvelte\b/g,
-      /\bNode\.js\b/g, /\bDeno\b/g, /\bPython\b/g, /\bRust\b/g, /\bGo\b/g,
-    ];
-
-    for (const pattern of conceptPatterns) {
-      if (pattern.test(content)) {
-        const concept = pattern.source.replace(/\\[bB]/g, '').replace(/\\s\+/g, ' ');
-        if (!keyConcepts.includes(concept)) keyConcepts.push(concept);
+    for (const [label, pattern] of CONCEPT_PATTERNS) {
+      if (pattern.test(content) && !keyConcepts.includes(label)) {
+        keyConcepts.push(label);
       }
     }
 
-    // Generate excerpt
     let excerpt = content;
     if (words > maxWords) {
-      // Take first paragraphs up to maxWords
       const paragraphs = content.split('\n\n');
       let wordCount = 0;
       const selected: string[] = [];

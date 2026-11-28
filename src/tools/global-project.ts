@@ -1,3 +1,5 @@
+import { resolveRoot } from '../core/paths.js';
+import { walk } from '../core/walker.js';
 import { getProjectSummary } from './project-summary.js';
 import { getDirectoryTree } from './directory-tree.js';
 import { getConfigDigest } from './config-digest.js';
@@ -8,6 +10,7 @@ import type { CacheManager } from '../core/cache.js';
 export interface GlobalProjectOptions {
   refresh?: boolean;
   depth?: number;
+  includeTests?: boolean;
 }
 
 export async function getGlobalProject(
@@ -15,15 +18,34 @@ export async function getGlobalProject(
   cache: CacheManager,
   options: GlobalProjectOptions = {},
 ): Promise<GlobalProjectOutput> {
-  const { refresh = false, depth = 3 } = options;
+  const { refresh = false, depth = 3, includeTests = false } = options;
   const startTime = Date.now();
+  const projectRoot = resolveRoot(root);
 
-  // Run all four exploration tools in parallel
-  const [summary, tree, configResult, entryResult] = await Promise.all([
-    getProjectSummary(root, cache, refresh),
-    getDirectoryTree(root, cache, { depth, includeTests: true, format: 'text', maxEntries: 200 }),
-    getConfigDigest(root, cache, {}),
-    getEntryPoints(root, cache),
+  if (refresh) {
+    cache.clear();
+  }
+
+  // Single shared filesystem walk instead of 3 redundant walks!
+  const sharedWalk = walk(projectRoot, { maxDepth: 8, includeTests: true });
+
+  const [summary, configResult] = await Promise.all([
+    getProjectSummary(projectRoot, cache, false, sharedWalk),
+    getConfigDigest(projectRoot, cache, {}),
+  ]);
+
+  const [tree, entryResult] = await Promise.all([
+    getDirectoryTree(projectRoot, cache, {
+      depth,
+      includeTests,
+      format: 'text',
+      maxEntries: 200,
+      preWalk: sharedWalk,
+    }),
+    getEntryPoints(projectRoot, cache, {
+      preWalk: sharedWalk,
+      detectedFrameworks: summary.frameworks,
+    }),
   ]);
 
   const elapsedMs = Date.now() - startTime;

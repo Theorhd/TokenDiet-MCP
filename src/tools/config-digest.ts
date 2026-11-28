@@ -1,7 +1,7 @@
 import { readdirSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { resolveRoot, resolveSecurePath } from '../core/paths.js';
-import { readFileSafe } from '../core/utils.js';
+import { readFileSafe, stripJsonComments } from '../core/utils.js';
 import type { ConfigOutput, ConfigDigest } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
@@ -26,9 +26,12 @@ export async function getConfigDigest(
   const configs: ConfigDigest[] = [];
   const knownConfigs = [
     'package.json', 'tsconfig.json', 'jsconfig.json',
+    'pnpm-workspace.yaml', 'turbo.json', 'lerna.json',
     'Cargo.toml', 'go.mod', 'pyproject.toml', 'setup.py', 'setup.cfg',
     'requirements.txt', 'Pipfile', 'Gemfile', '.ruby-version',
     'pom.xml', 'build.gradle', 'build.gradle.kts',
+    'Package.swift', 'pubspec.yaml', 'prisma/schema.prisma',
+    'openapi.yaml', 'openapi.yml', 'openapi.json', 'swagger.json',
     'Dockerfile', 'docker-compose.yml', 'docker-compose.yaml',
     'vite.config.ts', 'vite.config.js', 'vite.config.mjs',
     'tsup.config.ts', 'webpack.config.js',
@@ -86,13 +89,17 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
           devDeps: { count: pkg.devDependencies ? Object.keys(pkg.devDependencies).length : 0, top: pkg.devDependencies ? Object.keys(pkg.devDependencies).slice(0, 20) : [] },
           hasLockfile: existsSync(filePath.replace('package.json', 'package-lock.json')) ||
                        existsSync(filePath.replace('package.json', 'pnpm-lock.yaml')) ||
-                       existsSync(filePath.replace('package.json', 'yarn.lock')),
+                       existsSync(filePath.replace('package.json', 'yarn.lock')) ||
+                       existsSync(filePath.replace('package.json', 'bun.lockb')) ||
+                       existsSync(filePath.replace('package.json', 'bun.lock')),
         },
       };
     }
 
     if (filename === 'tsconfig.json' || filename === 'jsconfig.json') {
-      const cfg = JSON.parse(content);
+      // Strip JSONC comments & trailing commas so real-world tsconfigs never fail!
+      const cfg = JSON.parse(stripJsonComments(content));
+      const pathKeys = cfg.compilerOptions?.paths ? Object.keys(cfg.compilerOptions.paths) : [];
       return {
         file: filename,
         format: 'json',
@@ -102,7 +109,7 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
           moduleResolution: cfg.compilerOptions?.moduleResolution,
           strict: cfg.compilerOptions?.strict ?? false,
           jsx: cfg.compilerOptions?.jsx,
-          paths: cfg.compilerOptions?.paths ? Object.keys(cfg.compilerOptions.paths).length : 0,
+          paths: pathKeys.length > 0 ? pathKeys : 0,
           baseUrl: cfg.compilerOptions?.baseUrl,
           outDir: cfg.compilerOptions?.outDir,
           declaration: cfg.compilerOptions?.declaration ?? false,
@@ -111,8 +118,18 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       };
     }
 
+    if (filename === 'schema.prisma') {
+      const models = [...content.matchAll(/^model\s+(\w+)/gm)].map(m => m[1]);
+      const enums = [...content.matchAll(/^enum\s+(\w+)/gm)].map(m => m[1]);
+      const provider = content.match(/provider\s*=\s*"([^"]+)"/)?.[1];
+      return {
+        file: 'prisma/schema.prisma',
+        format: 'prisma',
+        summary: { provider, models, enums },
+      };
+    }
+
     if (filename === 'Cargo.toml') {
-      // Simple TOML extraction (no full parser needed)
       const nameMatch = content.match(/^name\s*=\s*"([^"]+)"/m);
       const editionMatch = content.match(/^edition\s*=\s*"([^"]+)"/m);
       const versionMatch = content.match(/^version\s*=\s*"([^"]+)"/m);
@@ -170,10 +187,7 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       return {
         file: 'requirements.txt',
         format: 'text',
-        summary: {
-          totalDeps: deps.length,
-          top: deps.slice(0, 30),
-        },
+        summary: { totalDeps: deps.length, top: deps.slice(0, 30) },
       };
     }
 
@@ -183,10 +197,7 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       return {
         file: 'Gemfile',
         format: 'text',
-        summary: {
-          gems: gemCount,
-          rubyVersion: rubyVersion?.[1],
-        },
+        summary: { gems: gemCount, rubyVersion: rubyVersion?.[1] },
       };
     }
 
@@ -196,10 +207,7 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       return {
         file: 'Dockerfile',
         format: 'text',
-        summary: {
-          stages,
-          baseImage: fromMatch?.[1],
-        },
+        summary: { stages, baseImage: fromMatch?.[1] },
       };
     }
 
@@ -212,10 +220,19 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       };
     }
 
-    // Generic JSON/YAML configs (biome, eslint, etc.)
+    if (filename.startsWith('openapi') || filename.startsWith('swagger')) {
+      const title = content.match(/title:\s*['"]?([^\n'"]+)/)?.[1];
+      const pathCount = (content.match(/^\s{2}\/[^\s:]+:/gm) || []).length;
+      return {
+        file: filename,
+        format: ext === 'json' ? 'json' : 'yaml',
+        summary: { title, endpoints: pathCount },
+      };
+    }
+
     if (ext === 'json' || filename.endsWith('.json')) {
       try {
-        const parsed = JSON.parse(content);
+        const parsed = JSON.parse(stripJsonComments(content));
         return {
           file: filename,
           format: 'json',
@@ -224,13 +241,10 @@ function parseConfigFile(filePath: string): ConfigDigest | null {
       } catch { /* skip */ }
     }
 
-    // JavaScript / TypeScript configs (vite, next, tsup, webpack, eslint, prettier)
     if (['ts', 'js', 'mjs', 'cjs'].includes(ext)) {
       const exportsFound: string[] = [];
       const defaultExport = content.match(/export\s+default\s+(?:defineConfig\s*\(\s*)?([^{\n]+)/);
-      if (defaultExport) {
-        exportsFound.push('default');
-      }
+      if (defaultExport) exportsFound.push('default');
 
       const namedExports = content.match(/export\s+(?:const|function|let|var)\s+(\w+)/g);
       if (namedExports) {

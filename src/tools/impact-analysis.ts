@@ -1,8 +1,9 @@
+import { basename } from 'node:path';
 import { resolveRoot, displayPath, toPosix, resolveSecurePath } from '../core/paths.js';
-import { walk } from '../core/walker.js';
-import { parseFile } from '../parsers/index.js';
-import { treeSitterManager } from '../parsers/treesitter.js';
-import { readFileSafe, resolveImportPath, resolveImportTarget } from '../core/utils.js';
+import { walk, SOURCE_LANGS } from '../core/walker.js';
+import { parseFile, treeSitterManager } from '../parsers/index.js';
+import { readFileSafe, resolveImportPath, resolveImportTarget, buildImportResolverContext } from '../core/utils.js';
+import { ensureFreshIndex } from '../core/sync.js';
 import type { CacheManager } from '../core/cache.js';
 import type { ImpactAnalysisOutput } from '../types/index.js';
 
@@ -13,39 +14,43 @@ export interface ImpactAnalysisOptions {
   maxDepth?: number;
 }
 
-export async function getImpactAnalysis(
-  root: string | undefined,
+export interface ReverseDependencyGraph {
+  inDegreeMap: Map<string, Set<string>>;
+  knownFiles: Set<string>;
+}
+
+/** Build the reverse dependency map ONCE (reusable across multiple files in getDiffSummary!) */
+export async function buildReverseDependencyGraph(
+  projectRoot: string,
   cache: CacheManager,
-  options: ImpactAnalysisOptions,
-): Promise<ImpactAnalysisOutput> {
-  const projectRoot = resolveRoot(root);
-  const { path: targetInput, maxDepth = 5 } = options;
-  const secureResolved = resolveSecurePath(projectRoot, targetInput);
-  const targetPath = toPosix(displayPath(projectRoot, secureResolved)).replace(/\/$/, '');
+): Promise<ReverseDependencyGraph> {
+  await ensureFreshIndex(projectRoot, cache);
+  const resolverCtx = buildImportResolverContext(projectRoot);
+  const inDegreeMap = new Map<string, Set<string>>();
+  const knownFiles = new Set<string>();
 
   const indexedAt = cache.getIndexedAt();
-  const inDegreeMap = new Map<string, Set<string>>(); // target -> Set of files that import target
-
   if (indexedAt) {
-    const knownFiles = new Set(cache.getAllFiles().map(f => toPosix(f.path)));
-    const rawImports = cache.getImportGraph('').filter(imp => !imp.isExternal);
+    for (const f of cache.getAllFiles()) {
+      knownFiles.add(toPosix(f.path));
+    }
+    const rawImports = cache.getImportGraph('');
     for (const imp of rawImports) {
       const from = toPosix(imp.from);
       const resolved =
-        (knownFiles.size > 0 ? resolveImportTarget(from, imp.to, knownFiles) : null) ??
-        toPosix(imp.to);
+        (knownFiles.size > 0 ? resolveImportTarget(from, imp.to, knownFiles, resolverCtx) : null) ??
+        (!imp.isExternal ? toPosix(imp.to) : null);
+      if (!resolved) continue;
       if (!inDegreeMap.has(resolved)) inDegreeMap.set(resolved, new Set());
       inDegreeMap.get(resolved)!.add(from);
     }
   } else {
-    try {
-      await treeSitterManager.init();
-    } catch {
-      // Fallback to regex
-    }
     const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
-    const sourceFiles = result.entries.filter(e => !e.isDir && ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php'].includes(e.lang));
-    const knownFilesSet = new Set(sourceFiles.map(f => toPosix(f.relative)));
+    const sourceFiles = result.entries.filter(e => !e.isDir && SOURCE_LANGS.has(e.lang));
+    for (const f of sourceFiles) knownFiles.add(toPosix(f.relative));
+    try {
+      await treeSitterManager.ensureLanguagesForFiles(sourceFiles.map(f => f.path));
+    } catch {}
 
     for (const file of sourceFiles) {
       const relPath = toPosix(file.relative);
@@ -54,17 +59,17 @@ export async function getImpactAnalysis(
 
       const parsed = parseFile(file.path, content);
       for (const imp of parsed.imports) {
-        if (imp.isExternal) continue;
-        const resolvedRel = resolveImportTarget(relPath, imp.from, knownFilesSet);
+        const resolvedRel = resolveImportTarget(relPath, imp.from, knownFiles, resolverCtx);
         if (resolvedRel) {
           if (!inDegreeMap.has(resolvedRel)) inDegreeMap.set(resolvedRel, new Set());
           inDegreeMap.get(resolvedRel)!.add(relPath);
           continue;
         }
+        if (imp.isExternal) continue;
         const candidates = resolveImportPath(file.path, imp.from);
         for (const candidate of candidates) {
           const candidateRel = toPosix(displayPath(projectRoot, candidate));
-          if (knownFilesSet.has(candidateRel)) {
+          if (knownFiles.has(candidateRel)) {
             if (!inDegreeMap.has(candidateRel)) inDegreeMap.set(candidateRel, new Set());
             inDegreeMap.get(candidateRel)!.add(relPath);
           }
@@ -73,8 +78,17 @@ export async function getImpactAnalysis(
     }
   }
 
-  // BFS reverse traversal (supports both exact file and directory prefix targets)
-  const visited = new Map<string, number>(); // file -> depth
+  return { inDegreeMap, knownFiles };
+}
+
+/** Fast O(V+E) impact query on a prebuilt reverse dependency graph */
+export function computeImpactFromGraph(
+  targetPath: string,
+  graph: ReverseDependencyGraph,
+  maxDepth = 5,
+): ImpactAnalysisOutput {
+  const { inDegreeMap, knownFiles } = graph;
+  const visited = new Map<string, number>();
   const seedFiles = new Set<string>([targetPath]);
   const dirPrefix = targetPath + '/';
   for (const key of inDegreeMap.keys()) {
@@ -100,13 +114,12 @@ export async function getImpactAnalysis(
 
   const directDependents: string[] = [];
   const indirectDependents: Array<{ file: string; depth: number }> = [];
-  const impactedTests: string[] = [];
+  const impactedTestsSet = new Set<string>();
 
   for (const [file, depth] of visited.entries()) {
     if (isTestFile(file)) {
-      impactedTests.push(file);
+      impactedTestsSet.add(file);
     }
-
     if (depth === 1) {
       directDependents.push(file);
     } else {
@@ -114,9 +127,30 @@ export async function getImpactAnalysis(
     }
   }
 
+  // Also discover naming-convention test files (e.g. foo.go -> foo_test.go, foo.py -> test_foo.py, Foo.java -> FooTest.java)
+  const targetStem = basename(targetPath).replace(/\.[^.]+$/, '').toLowerCase();
+  if (targetStem && targetStem !== 'index' && targetStem !== 'mod' && targetStem !== '__init__') {
+    for (const f of knownFiles) {
+      if (!isTestFile(f) || impactedTestsSet.has(f)) continue;
+      const testBase = basename(f).toLowerCase();
+      if (
+        testBase === `${targetStem}.test.ts` ||
+        testBase === `${targetStem}.spec.ts` ||
+        testBase === `${targetStem}.test.tsx` ||
+        testBase === `${targetStem}.test.js` ||
+        testBase === `${targetStem}_test.go` ||
+        testBase === `test_${targetStem}.py` ||
+        testBase === `${targetStem}test.java` ||
+        testBase === `${targetStem}test.kt`
+      ) {
+        impactedTestsSet.add(f);
+      }
+    }
+  }
+
   directDependents.sort();
   indirectDependents.sort((a, b) => a.depth - b.depth || a.file.localeCompare(b.file));
-  impactedTests.sort();
+  const impactedTests = Array.from(impactedTestsSet).sort();
 
   const totalImpactedFiles = directDependents.length + indirectDependents.length;
 
@@ -135,11 +169,26 @@ export async function getImpactAnalysis(
   };
 }
 
+export async function getImpactAnalysis(
+  root: string | undefined,
+  cache: CacheManager,
+  options: ImpactAnalysisOptions,
+): Promise<ImpactAnalysisOutput> {
+  const projectRoot = resolveRoot(root);
+  const { path: targetInput, maxDepth = 5 } = options;
+  const secureResolved = resolveSecurePath(projectRoot, targetInput);
+  const targetPath = toPosix(displayPath(projectRoot, secureResolved)).replace(/\/$/, '');
+
+  const graph = await buildReverseDependencyGraph(projectRoot, cache);
+  return computeImpactFromGraph(targetPath, graph, maxDepth);
+}
+
 function isTestFile(filePath: string): boolean {
   const norm = toPosix(filePath);
   return norm.startsWith('test/') || norm.startsWith('tests/') || norm.startsWith('__tests__/') ||
     /\/(?:tests?|__tests__|spec)\//.test(norm) ||
     /\.(?:test|spec)\.(?:ts|tsx|js|jsx|py|go|rs|cs|rb)$/.test(norm) ||
     /(?:^|\/)test_[^/]+\.py$/.test(norm) ||
-    /_[^/]*_test\.go$/.test(norm);
+    /_test\.go$/.test(norm) ||
+    /Test\.(?:java|kt)$/.test(norm);
 }

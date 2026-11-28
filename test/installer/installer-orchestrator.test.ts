@@ -48,7 +48,8 @@ describe('installer orchestrator', () => {
     expect(results.every((r) => r.success)).toBe(true);
 
     const statuses = await getOverallStatus({ homeDir: tmpHome });
-    expect(statuses.every((s) => s.mcpConfigured)).toBe(true);
+    const coreStatuses = statuses.filter((s) => ['claude', 'antigravity', 'opencode'].includes(s.target));
+    expect(coreStatuses.every((s) => s.mcpConfigured)).toBe(true);
   });
 
   it('uninstalls from all targets', async () => {
