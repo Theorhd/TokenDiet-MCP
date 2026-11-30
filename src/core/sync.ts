@@ -2,29 +2,114 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveRoot, toPosix } from './paths.js';
-import { detectLanguage, shouldSkipFile } from './walker.js';
-import { readFileSafe, computeContentHash, ENV } from './utils.js';
+import { walk, detectLanguage, shouldSkipFile } from './walker.js';
+import { readFileSafe, computeContentHash, normalizeLang, ENV } from './utils.js';
 import { parseFile, treeSitterManager } from '../parsers/index.js';
-import { refreshIndex } from '../tools/refresh.js';
+import { workerPool } from '../parsers/worker-pool.js';
 import type { CacheManager } from './cache.js';
 
 const SYNC_DEBOUNCE_MS = 2000;
 const lastSyncByRoot = new Map<string, number>();
 
-/** Reset debounce state (useful for tests or explicit refresh_index) */
-export function markRootSynced(root: string): void {
-  lastSyncByRoot.set(root, Date.now());
+interface PendingIndexItem {
+  relative: string;
+  fullPath: string;
+  floorMtime: number;
+  size: number;
+  lang: string;
 }
 
-/** Alias called by refreshIndex after updating SQLite */
-export function invalidateSyncDebounce(root: string): void {
-  lastSyncByRoot.set(root, Date.now());
+const TREE_SITTER_LANGS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php',
+  'c', 'cpp', 'swift', 'kt', 'dart', 'zig', 'scala', 'ex',
+]);
+
+/** Full incremental project indexer stored in core/ so sync and refresh_index share it without circular imports */
+export async function indexProjectFiles(
+  root: string | undefined,
+  cache: CacheManager,
+): Promise<{ reindexed: number; removed: number; elapsedMs: number }> {
+  const projectRoot = resolveRoot(root);
+  const startTime = Date.now();
+
+  const result = walk(projectRoot, { maxDepth: 8, includeTests: true });
+  const validPaths = new Set<string>();
+  const pendingItems: PendingIndexItem[] = [];
+  const treeSitterEnabled = !ENV.disableTreeSitter;
+
+  for (const entry of result.entries) {
+    if (entry.isDir) continue;
+    validPaths.add(entry.relative);
+
+    let mtimeMs = entry.mtimeMs;
+    if (!mtimeMs) {
+      try {
+        mtimeMs = statSync(entry.path).mtimeMs;
+      } catch {
+        mtimeMs = Date.now();
+      }
+    }
+    const floorMtime = Math.floor(mtimeMs);
+    const canonicalLang = normalizeLang(entry.lang);
+    const requireFull = treeSitterEnabled && TREE_SITTER_LANGS.has(canonicalLang);
+
+    if (cache.isFileUnchanged(entry.relative, floorMtime, entry.size, requireFull)) {
+      continue;
+    }
+
+    pendingItems.push({
+      relative: entry.relative,
+      fullPath: entry.path,
+      floorMtime,
+      size: entry.size,
+      lang: canonicalLang,
+    });
+  }
+
+  const parseResults = await workerPool.parseFiles(pendingItems.map(item => item.fullPath));
+  const parseResultMap = new Map(parseResults.map(r => [r.filePath, r]));
+
+  let reindexed = 0;
+  cache.withTransaction(() => {
+    for (const item of pendingItems) {
+      const res = parseResultMap.get(item.fullPath);
+      if (!res) continue;
+      const parsed = res.parsed;
+
+      cache.upsertFile(
+        item.relative,
+        item.floorMtime,
+        item.size,
+        item.lang,
+        parsed.tier ?? 'regex',
+        parsed.lines,
+        parsed.bytes,
+        parsed.precision,
+        parsed.symbols,
+        parsed.imports,
+        parsed.purpose,
+        {
+          contentHash: res.contentHash,
+          reExports: parsed.reExports,
+          calls: parsed.calls,
+        },
+      );
+      reindexed++;
+    }
+  });
+
+  const removed = cache.removeStaleFiles(validPaths);
+  cache.setIndexed();
+  lastSyncByRoot.set(projectRoot, Date.now());
+
+  const elapsedMs = Date.now() - startTime;
+  return { reindexed, removed, elapsedMs };
 }
 
 /**
  * Transparently keeps the SQLite cache fresh before queries.
  * - Mock caches (without upsertFile / deleteFile) are left untouched for unit tests.
- * - Unindexed real caches trigger a full initial refreshIndex().
+ * - Unindexed real caches trigger a full initial indexProjectFiles().
  * - Indexed real caches run a fast git-status delta check (<5ms) with a 2s debounce.
  */
 export async function ensureFreshIndex(
@@ -32,7 +117,6 @@ export async function ensureFreshIndex(
   cache: CacheManager,
   options: { force?: boolean } = {},
 ): Promise<boolean> {
-  // Detect mock caches in unit tests
   if (!cache || typeof (cache as any).upsertFile !== 'function' || typeof (cache as any).deleteFile !== 'function') {
     return Boolean(cache?.getIndexedAt?.());
   }
@@ -41,8 +125,7 @@ export async function ensureFreshIndex(
   const indexedAt = cache.getIndexedAt();
 
   if (!indexedAt) {
-    await refreshIndex(projectRoot, cache);
-    lastSyncByRoot.set(projectRoot, Date.now());
+    await indexProjectFiles(projectRoot, cache);
     return true;
   }
 
@@ -52,7 +135,6 @@ export async function ensureFreshIndex(
     return true;
   }
 
-  // Fast delta sync via git status --porcelain if inside a git repo
   try {
     const out = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain'], {
       cwd: projectRoot,
@@ -141,10 +223,8 @@ export async function ensureFreshIndex(
     lastSyncByRoot.set(projectRoot, now);
     return true;
   } catch {
-    // Not a git repo or git unavailable — fallback to lightweight refresh if >30s old
     if (now - lastSync > 30_000) {
-      await refreshIndex(projectRoot, cache);
-      lastSyncByRoot.set(projectRoot, now);
+      await indexProjectFiles(projectRoot, cache);
     }
     return true;
   }

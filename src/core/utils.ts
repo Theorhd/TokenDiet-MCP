@@ -7,13 +7,6 @@ import type { OutputFormat, ToolProfile } from '../types/index.js';
 /** Max file size (10 MB) to prevent OOM/DoS attacks */
 export const MAX_SAFE_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 
-/** All source/schema languages indexed for symbols and graphs */
-export const INDEXABLE_LANGS = new Set([
-  'ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'cs', 'rb', 'php',
-  'c', 'cpp', 'swift', 'kt', 'dart', 'zig', 'scala', 'ex',
-  'vue', 'svelte', 'prisma', 'sql', 'graphql', 'proto', 'tf',
-]);
-
 /** Canonicalize language names so SQLite & tools always use consistent short codes */
 export function normalizeLang(lang: string): string {
   const map: Record<string, string> = {
@@ -124,11 +117,6 @@ export function firstDocSentence(comment: string): string {
   if (match) return truncate(match[1].trim(), 200);
 
   return truncate(cleaned.split('\n')[0]?.trim() ?? '', 200);
-}
-
-/** Check if file exists */
-export function fileExists(filePath: string): boolean {
-  return existsSync(filePath);
 }
 
 /** Token budget estimator (~1 token per 3.5 chars for prose; backwards-compatible) */

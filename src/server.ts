@@ -38,38 +38,9 @@ import { getContextPack } from './tools/context-pack.js';
 import { searchPatterns } from './tools/search-patterns.js';
 import { getTokenMetrics } from './tools/token-metrics.js';
 import { getDiagnostics } from './tools/diagnostics.js';
+import { SERVER_VERSION, ALL_TOOL_NAMES } from './core/manifest.js';
 
-export const SERVER_VERSION = '0.6.0';
-
-/** Single source of truth for all TokenDiet MCP tool names (shared with installers!) */
-export const ALL_TOOL_NAMES = [
-  'get_global_project',
-  'get_project_summary',
-  'get_directory_tree',
-  'get_file_overview',
-  'get_files_overview',
-  'get_module_graph',
-  'search_symbols',
-  'search_patterns',
-  'get_config_digest',
-  'get_entry_points',
-  'get_architecture_notes',
-  'refresh_index',
-  'find_dead_code',
-  'get_symbol_body',
-  'get_symbol_bodies',
-  'get_type_definitions',
-  'get_symbol_references',
-  'get_call_graph',
-  'get_context_pack',
-  'get_changed_symbols',
-  'get_folded_file',
-  'get_impact_analysis',
-  'get_diff_summary',
-  'get_workspaces',
-  'get_token_metrics',
-  'get_diagnostics',
-] as const;
+export { SERVER_VERSION, ALL_TOOL_NAMES };
 
 const MINIMAL_PROFILE_TOOLS = new Set<string>([
   'get_global_project',
@@ -156,27 +127,110 @@ function buildToolResponse(
   return response;
 }
 
+function sumUniqueFileTokens(files: Iterable<string>, cache: CacheManager): number {
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  for (const f of files) {
+    if (!f || seen.has(f)) continue;
+    seen.add(f);
+    const ov = cache.getFileOverview(f);
+    if (ov?.bytes) totalBytes += ov.bytes;
+  }
+  return Math.ceil(totalBytes / 3.1);
+}
+
 function estimateRawEquivalent(toolName: string, result: any, cache: CacheManager, returnedTokens: number): number {
   try {
+    // Non-reading / maintenance tools do not substitute raw file reads — report 0 fake savings
+    if (toolName === 'get_diagnostics' || toolName === 'refresh_index') {
+      return returnedTokens;
+    }
+
     if (toolName === 'get_file_overview' && result?.bytes) {
       return Math.max(returnedTokens, Math.ceil(result.bytes / 3.1));
     }
-    if (toolName === 'get_folded_file' && result?.totalLines) {
-      return Math.max(returnedTokens, result.totalLines * 11);
+    if (toolName === 'get_files_overview' && Array.isArray(result?.files)) {
+      let totalBytes = 0;
+      for (const item of result.files) {
+        if (item?.bytes) totalBytes += item.bytes;
+      }
+      if (totalBytes > 0) return Math.max(returnedTokens, Math.ceil(totalBytes / 3.1));
+    }
+    if (toolName === 'get_folded_file') {
+      const ov = result?.file ? cache.getFileOverview(result.file) : null;
+      if (ov?.bytes) return Math.max(returnedTokens, Math.ceil(ov.bytes / 3.1));
+      if (result?.totalLines) return Math.max(returnedTokens, result.totalLines * 11);
     }
     if (toolName === 'get_symbol_body' && result?.file) {
       const ov = cache.getFileOverview(result.file);
       if (ov?.bytes) return Math.max(returnedTokens, Math.ceil(ov.bytes / 3.1));
     }
-    if (toolName === 'get_global_project' || toolName === 'get_project_summary') {
-      return Math.max(returnedTokens * 4, 5000);
+    if (toolName === 'get_symbol_bodies' && Array.isArray(result?.items)) {
+      const est = sumUniqueFileTokens(result.items.map((i: any) => i?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
     }
-    if (toolName === 'find_dead_code' || toolName === 'get_module_graph') {
+    if (toolName === 'get_context_pack' && Array.isArray(result?.sections)) {
+      const est = sumUniqueFileTokens(result.sections.map((s: any) => s?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_call_graph') {
+      const files: string[] = [];
+      if (result?.file) files.push(result.file);
+      for (const c of result?.callers ?? []) if (c?.callerFile) files.push(c.callerFile);
+      for (const c of result?.callees ?? []) if (c?.calleeFile) files.push(c.calleeFile);
+      const est = sumUniqueFileTokens(files, cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_symbol_references' && Array.isArray(result?.references)) {
+      const est = sumUniqueFileTokens(result.references.map((r: any) => r?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_type_definitions' && Array.isArray(result?.types)) {
+      const est = sumUniqueFileTokens(result.types.map((t: any) => t?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'search_symbols' && Array.isArray(result?.matches)) {
+      const est = sumUniqueFileTokens(result.matches.map((m: any) => m?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'search_patterns' && Array.isArray(result?.matches)) {
+      const est = sumUniqueFileTokens(result.matches.map((m: any) => m?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_changed_symbols' && Array.isArray(result?.changedFiles)) {
+      const est = sumUniqueFileTokens(result.changedFiles.map((f: any) => f?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_diff_summary' && Array.isArray(result?.criticalChanges)) {
+      const est = sumUniqueFileTokens(result.criticalChanges.map((c: any) => c?.file), cache);
+      if (est > 0) return Math.max(returnedTokens, est);
+    }
+    if (toolName === 'get_architecture_notes' && Array.isArray(result?.sources)) {
+      const totalWords = result.sources.reduce((acc: number, s: any) => acc + (s?.words ?? 0), 0);
+      if (totalWords > 0) return Math.max(returnedTokens, Math.ceil(totalWords * 1.4));
+    }
+    if (toolName === 'get_config_digest' && Array.isArray(result?.configs)) {
+      return Math.max(returnedTokens, result.configs.length * 450);
+    }
+    if (toolName === 'get_entry_points') {
       const stats = cache.getStats();
-      return Math.max(returnedTokens * 5, Math.min(25_000, Math.ceil(stats.totalBytes / 10)));
+      return Math.max(returnedTokens, Math.min(8000, Math.ceil(stats.totalBytes / 25)));
+    }
+    if (toolName === 'get_workspaces') {
+      return Math.max(returnedTokens, 250 + (result?.totalPackages ?? 0) * 180);
+    }
+    if (toolName === 'get_global_project' || toolName === 'get_project_summary') {
+      const stats = cache.getStats();
+      return Math.max(returnedTokens, Math.min(18_000, stats.fileCount * 45 + 2200));
+    }
+    if (toolName === 'find_dead_code' || toolName === 'get_module_graph' || toolName === 'get_impact_analysis') {
+      const stats = cache.getStats();
+      if (stats.totalBytes > 0) {
+        return Math.max(returnedTokens, Math.min(60_000, Math.ceil(stats.totalBytes / 3.1)));
+      }
     }
   } catch {}
-  return Math.max(returnedTokens, Math.round(returnedTokens * 4));
+  return returnedTokens;
 }
 
 export interface CreateServerOptions {
@@ -376,12 +430,19 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     baseSchema.extend({
       pattern: z.enum(['todos', 'env_vars', 'implements', 'routes', 'exports_by_kind']).describe('Pattern type'),
       target: z.string().optional().describe('Optional filter (interface name, tag, kind, prefix)'),
+      includeTests: z.boolean().optional().default(false).describe('Include test files'),
       limit: z.number().optional().default(50).describe('Max results'),
       offset: z.number().optional().default(0).describe('Pagination offset'),
     }),
     async (p) => {
       const cache = getPooledCache(p.root);
-      const res = await searchPatterns(p.root, cache, { pattern: p.pattern, target: p.target, limit: p.limit, offset: p.offset });
+      const res = await searchPatterns(p.root, cache, {
+        pattern: p.pattern,
+        target: p.target,
+        includeTests: p.includeTests,
+        limit: p.limit,
+        offset: p.offset,
+      });
       return buildToolResponse('search_patterns', cache, res, { format: p.format, maxTokens: p.maxTokens, truncationKey: 'matches' });
     },
   );
@@ -623,11 +684,12 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     'Reverse dependency blast radius and impacted test suites for a file/module.',
     baseSchema.extend({
       path: z.string().describe('Target file or dir'),
+      symbol: z.string().optional().describe('Optional symbol name to narrow direct importers'),
       maxDepth: z.number().optional().default(5).describe('Max transitive depth'),
     }),
     async (p) => {
       const cache = getPooledCache(p.root);
-      const res = await getImpactAnalysis(p.root, cache, { path: p.path, maxDepth: p.maxDepth });
+      const res = await getImpactAnalysis(p.root, cache, { path: p.path, symbol: p.symbol, maxDepth: p.maxDepth });
       return buildToolResponse('get_impact_analysis', cache, res, { format: p.format, maxTokens: p.maxTokens });
     },
   );
@@ -662,10 +724,12 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
   reg(
     'get_token_metrics',
     'Show cumulative token savings telemetry recorded by TokenDiet for this project.',
-    baseSchema,
+    baseSchema.extend({
+      reset: z.boolean().optional().default(false).describe('Clear recorded metrics before returning'),
+    }),
     async (p) => {
       const cache = getPooledCache(p.root);
-      const res = await getTokenMetrics(cache);
+      const res = await getTokenMetrics(cache, { reset: p.reset });
       return buildToolResponse('get_token_metrics', cache, res, { format: p.format, maxTokens: p.maxTokens });
     },
   );

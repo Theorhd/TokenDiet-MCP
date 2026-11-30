@@ -80,6 +80,17 @@ function compactJsonPayload(toolName: string, data: any): any {
   return data;
 }
 
+/** Place visibility/async/static modifiers BEFORE ClassName.methodName instead of `ClassName.private method` */
+function qualifySignature(sig: string, parentSymbol?: string): string {
+  if (!parentSymbol || !sig || sig.includes(parentSymbol)) return sig;
+  const modRe = /^((?:(?:export|default|declare|public|private|protected|readonly|static|async|abstract|override|get|set|pub(?:\([^)]*\))?)\s+)+)/;
+  const m = sig.match(modRe);
+  if (m) {
+    return `${m[1]}${parentSymbol}.${sig.slice(m[1]!.length)}`;
+  }
+  return `${parentSymbol}.${sig}`;
+}
+
 /** Render TOON/tabular compact text for any TokenDiet tool (-37% to -68% tokens vs JSON) */
 export function formatCompact(toolName: string, data: any): string {
   if (typeof data === 'string') return data;
@@ -135,9 +146,10 @@ export function formatCompact(toolName: string, data: any): string {
       lines.push(`symbols(${fo.symbols.length})[lines|exp|kind|sig]:`);
       for (const s of fo.symbols) {
         const range = s.endLine && s.endLine > s.line ? `${s.line}-${s.endLine}` : `${s.line}`;
-        const label = s.signature || (s.parentSymbol ? `${s.parentSymbol}.${s.name}` : s.name);
-        const prefix = s.parentSymbol && s.signature && !s.signature.includes(s.parentSymbol) ? `${s.parentSymbol}.` : '';
-        lines.push(`${range}|${s.exported ? '+' : '-'}|${s.kind}|${prefix}${label}${s.doc ? ' // ' + s.doc : ''}`);
+        const label = s.signature
+          ? qualifySignature(s.signature, s.parentSymbol)
+          : (s.parentSymbol ? `${s.parentSymbol}.${s.name}` : s.name);
+        lines.push(`${range}|${s.exported ? '+' : '-'}|${s.kind}|${label}${s.doc ? ' // ' + s.doc : ''}`);
       }
       return lines.join('\n');
     }
@@ -153,19 +165,17 @@ export function formatCompact(toolName: string, data: any): string {
 
     case 'get_module_graph': {
       const mg = data as ModuleGraph;
+      const extEntries = Object.entries(mg.external);
       const lines: string[] = [
         `graph(${mg.scope}) nodes=${mg.nodes.length} edges=${mg.edges.length}`,
         mg.hubs.length ? `hubs: ${mg.hubs.join(', ')}` : '',
         `cycles: ${mg.cycles.length ? mg.cycles.map(c => c.join('->')).join('; ') : 'none'}`,
+        extEntries.length > 0 ? `external: ${extEntries.map(([k, v]) => `${k}(${v})`).join(', ')}` : '',
         'nodes[id|lang|exp|KB]:',
         ...mg.nodes.map(n => `${n.id}|${n.lang}|${n.exportCount}|${(n.size / 1024).toFixed(1)}`),
         'edges[from->to:via]:',
         ...mg.edges.map(e => `${e.from}->${e.to}${e.via.length ? ': ' + e.via.join(',') : ''}`),
       ].filter(Boolean);
-      const extEntries = Object.entries(mg.external);
-      if (extEntries.length > 0) {
-        lines.push(`external: ${extEntries.map(([k, v]) => `${k}(${v})`).join(', ')}`);
-      }
       if (mg._truncated) lines.push(`_truncated: ${mg._truncated}`);
       return lines.join('\n');
     }
@@ -174,10 +184,7 @@ export function formatCompact(toolName: string, data: any): string {
       const sr = data as SearchOutput;
       const lines: string[] = [
         `matches(${sr.matches.length}/${sr.totalMatches}${sr.nextOffset !== undefined ? `, nextOffset=${sr.nextOffset}` : ''})[file:line|kind|sig]:`,
-        ...sr.matches.map(m => {
-          const qual = m.parentSymbol && !m.signature.includes(m.parentSymbol) ? `${m.parentSymbol}.` : '';
-          return `${m.file}:${m.line}|${m.kind}|${qual}${m.signature}`;
-        }),
+        ...sr.matches.map(m => `${m.file}:${m.line}|${m.kind}|${qualifySignature(m.signature, m.parentSymbol)}`),
       ];
       return lines.join('\n');
     }
@@ -308,8 +315,9 @@ export function formatCompact(toolName: string, data: any): string {
 
     case 'get_impact_analysis': {
       const ia = data as ImpactAnalysisOutput;
+      const label = ia.symbol ? `${ia.target}#${ia.symbol}` : ia.target;
       const lines = [
-        `impact(${ia.target}) blast=${ia.blastRadius} total=${ia.totalImpactedFiles}`,
+        `impact(${label}) blast=${ia.blastRadius} total=${ia.totalImpactedFiles}`,
         ia.directDependents.length ? `direct(${ia.directDependents.length}): ${ia.directDependents.join(', ')}` : 'direct: none',
         ia.indirectDependents.length ? `indirect(${ia.indirectDependents.length}): ${ia.indirectDependents.map(d => `${d.file}(d${d.depth})`).join(', ')}` : '',
         ia.impactedTests.length ? `tests(${ia.impactedTests.length}): ${ia.impactedTests.join(', ')}` : 'tests: none',
@@ -346,13 +354,15 @@ export function formatCompact(toolName: string, data: any): string {
       if (cg.callers.length > 0) {
         lines.push('callers[file:line|caller]:');
         for (const c of cg.callers) {
-          lines.push(`${c.callerFile}:${c.line}|${c.callerSymbol}`);
+          const mult = c.count && c.count > 1 ? ` (x${c.count})` : '';
+          lines.push(`${c.callerFile}:${c.line}|${c.callerSymbol}${mult}`);
         }
       }
       if (cg.callees.length > 0) {
         lines.push('callees[line|callee|target]:');
         for (const c of cg.callees) {
-          lines.push(`L${c.line}|${c.calleeName}${c.calleeFile ? `|${c.calleeFile}` : ''}`);
+          const mult = c.count && c.count > 1 ? ` (x${c.count})` : '';
+          lines.push(`L${c.line}|${c.calleeName}${mult}${c.calleeFile ? `|${c.calleeFile}` : ''}`);
         }
       }
       return lines.join('\n');

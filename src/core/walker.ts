@@ -317,15 +317,3 @@ export function countLines(filePath: string): number {
     return 0;
   }
 }
-
-export function countFilesInDir(entries: WalkEntry[], dirRelative: string): number {
-  const normDir = toPosix(dirRelative);
-  return entries.filter(e => !e.isDir && e.relative.startsWith(normDir + '/')).length;
-}
-
-export function countLocInDir(entries: WalkEntry[], dirRelative: string): number {
-  const normDir = toPosix(dirRelative);
-  return entries
-    .filter(e => !e.isDir && e.relative.startsWith(normDir + '/'))
-    .reduce((sum, e) => sum + countLines(e.path), 0);
-}

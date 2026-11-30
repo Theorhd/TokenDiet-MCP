@@ -1,12 +1,32 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveRoot } from '../core/paths.js';
-import { readFileSafe, truncate } from '../core/utils.js';
+import { readFileSafe } from '../core/utils.js';
 import type { ArchitectureNotes, ArchNote } from '../types/index.js';
 import type { CacheManager } from '../core/cache.js';
 
 export interface ArchitectureNotesOptions {
   maxWords?: number;
+}
+
+/** Truncate markdown/text cleanly at an exact word boundary without slicing mid-URL or mid-word */
+function truncateToWords(content: string, maxWords: number): string {
+  const paragraphs = content.split('\n\n');
+  let wordCount = 0;
+  const selected: string[] = [];
+  for (const para of paragraphs) {
+    const paraWords = para.trim().split(/\s+/).filter(Boolean);
+    if (wordCount + paraWords.length > maxWords) {
+      const remaining = maxWords - wordCount;
+      if (remaining > 0) {
+        selected.push(paraWords.slice(0, remaining).join(' ') + '…');
+      }
+      break;
+    }
+    selected.push(para);
+    wordCount += paraWords.length;
+  }
+  return selected.join('\n\n');
 }
 
 /** Explicit [cleanLabel, regex] pairs — prevents raw regex syntax leaking into keyConcepts! */
@@ -109,7 +129,7 @@ export async function getArchitectureNotes(
       }
     }
 
-    const words = content.split(/\s+/).length;
+    const words = content.trim().split(/\s+/).filter(Boolean).length;
 
     for (const [label, pattern] of CONCEPT_PATTERNS) {
       if (pattern.test(content) && !keyConcepts.includes(label)) {
@@ -117,27 +137,12 @@ export async function getArchitectureNotes(
       }
     }
 
-    let excerpt = content;
-    if (words > maxWords) {
-      const paragraphs = content.split('\n\n');
-      let wordCount = 0;
-      const selected: string[] = [];
-      for (const para of paragraphs) {
-        const w = para.split(/\s+/).length;
-        if (wordCount + w > maxWords) {
-          selected.push(para.slice(0, (maxWords - wordCount) * 6) + '…');
-          break;
-        }
-        selected.push(para);
-        wordCount += w;
-      }
-      excerpt = selected.join('\n\n');
-    }
+    const excerpt = words > maxWords ? truncateToWords(content, maxWords) : content;
 
     sources.push({
       path: source,
       words: Math.min(words, maxWords),
-      excerpt: truncate(excerpt, maxWords * 6),
+      excerpt,
     });
   }
 

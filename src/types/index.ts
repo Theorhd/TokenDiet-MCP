@@ -48,6 +48,7 @@ export interface SymbolInfo {
   kind: SymbolKind;
   line: number;
   endLine?: number;
+  bodyStartLine?: number;
   parentSymbol?: string;
   signature: string;
   doc: string;
@@ -202,23 +203,6 @@ export interface ArchitectureNotes {
   keyConcepts: string[];
 }
 
-// ─── Cache ──────────────────────────────────────────────────────
-export interface CacheEntry {
-  path: string;
-  mtime: number;
-  size: number;
-  lang: string;
-  tier: 'tree-sitter' | 'regex' | 'skip';
-  lines: number;
-  bytes: number;
-  contentHash?: string;
-  symbols: SymbolInfo[];
-  imports: ImportInfo[];
-  reExports?: ReExportInfo[];
-  calls?: CallInfo[];
-  precision: Precision;
-}
-
 // ─── Parser Interface ───────────────────────────────────────────
 export interface Parser {
   readonly language: string;
@@ -364,6 +348,7 @@ export interface FoldedFileOutput {
 // ─── Impact Analysis ────────────────────────────────────────────
 export interface ImpactAnalysisOutput {
   target: string;
+  symbol?: string;
   directDependents: string[];
   indirectDependents: Array<{ file: string; depth: number }>;
   impactedTests: string[];
@@ -413,6 +398,7 @@ export interface CallGraphEdge {
   calleeName: string;
   calleeFile?: string;
   line: number;
+  count?: number;
 }
 
 export interface CallGraphOutput {
@@ -496,10 +482,4 @@ export interface DiagnosticsOutput {
   errorCount: number;
   warningCount: number;
   note?: string;
-}
-
-// ─── Tool Context ───────────────────────────────────────────────
-export interface ToolContext {
-  root: string;
-  cache: unknown;
 }

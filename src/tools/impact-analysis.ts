@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import { resolveRoot, displayPath, toPosix, resolveSecurePath } from '../core/paths.js';
 import { walk, SOURCE_LANGS } from '../core/walker.js';
 import { parseFile, treeSitterManager } from '../parsers/index.js';
@@ -11,6 +11,7 @@ export type { ImpactAnalysisOutput };
 
 export interface ImpactAnalysisOptions {
   path: string;
+  symbol?: string;
   maxDepth?: number;
 }
 
@@ -86,6 +87,7 @@ export function computeImpactFromGraph(
   targetPath: string,
   graph: ReverseDependencyGraph,
   maxDepth = 5,
+  options: { symbol?: string; projectRoot?: string } = {},
 ): ImpactAnalysisOutput {
   const { inDegreeMap, knownFiles } = graph;
   const visited = new Map<string, number>();
@@ -96,6 +98,12 @@ export function computeImpactFromGraph(
       seedFiles.add(key);
     }
   }
+
+  const symbolFilter = options.symbol?.trim();
+  const symRegex = symbolFilter
+    ? new RegExp(`\\b${symbolFilter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)
+    : null;
+
   const queue: Array<{ file: string; depth: number }> = [...seedFiles].map(file => ({ file, depth: 0 }));
 
   while (queue.length > 0) {
@@ -105,6 +113,11 @@ export function computeImpactFromGraph(
     const importers = inDegreeMap.get(file) || new Set<string>();
     for (const imp of importers) {
       if (seedFiles.has(imp)) continue;
+      // At depth 0, when scoping by symbol, keep only direct importers that actually reference the symbol
+      if (depth === 0 && symRegex && options.projectRoot) {
+        const content = readFileSafe(join(options.projectRoot, imp));
+        if (content && !symRegex.test(content)) continue;
+      }
       if (!visited.has(imp)) {
         visited.set(imp, depth + 1);
         queue.push({ file: imp, depth: depth + 1 });
@@ -119,6 +132,7 @@ export function computeImpactFromGraph(
   for (const [file, depth] of visited.entries()) {
     if (isTestFile(file)) {
       impactedTestsSet.add(file);
+      continue;
     }
     if (depth === 1) {
       directDependents.push(file);
@@ -152,7 +166,7 @@ export function computeImpactFromGraph(
   indirectDependents.sort((a, b) => a.depth - b.depth || a.file.localeCompare(b.file));
   const impactedTests = Array.from(impactedTestsSet).sort();
 
-  const totalImpactedFiles = directDependents.length + indirectDependents.length;
+  const totalImpactedFiles = directDependents.length + indirectDependents.length + impactedTests.length;
 
   let blastRadius: ImpactAnalysisOutput['blastRadius'] = 'low';
   if (totalImpactedFiles > 25) blastRadius = 'critical';
@@ -161,6 +175,7 @@ export function computeImpactFromGraph(
 
   return {
     target: targetPath,
+    symbol: symbolFilter || undefined,
     directDependents,
     indirectDependents,
     impactedTests,
@@ -175,12 +190,12 @@ export async function getImpactAnalysis(
   options: ImpactAnalysisOptions,
 ): Promise<ImpactAnalysisOutput> {
   const projectRoot = resolveRoot(root);
-  const { path: targetInput, maxDepth = 5 } = options;
+  const { path: targetInput, symbol, maxDepth = 5 } = options;
   const secureResolved = resolveSecurePath(projectRoot, targetInput);
   const targetPath = toPosix(displayPath(projectRoot, secureResolved)).replace(/\/$/, '');
 
   const graph = await buildReverseDependencyGraph(projectRoot, cache);
-  return computeImpactFromGraph(targetPath, graph, maxDepth);
+  return computeImpactFromGraph(targetPath, graph, maxDepth, { symbol, projectRoot });
 }
 
 function isTestFile(filePath: string): boolean {

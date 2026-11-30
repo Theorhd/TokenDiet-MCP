@@ -93,15 +93,12 @@ export async function getFoldedFile(
       endLineIdx = findBraceEnd(lines, startLineIdx);
     }
 
-    // Find the actual header end line (supports multi-line function/method signatures!)
+    // Find the actual header end line (prefer AST bodyStartLine; fallback respects balanced parens & inline object return types!)
     let headerEndIdx = startLineIdx;
-    if (!isPython) {
-      for (let i = startLineIdx; i <= Math.min(endLineIdx, startLineIdx + 8); i++) {
-        if ((lines[i] ?? '').includes('{')) {
-          headerEndIdx = i;
-          break;
-        }
-      }
+    if (sym.bodyStartLine !== undefined && sym.bodyStartLine >= sym.line && sym.bodyStartLine - 1 <= endLineIdx) {
+      headerEndIdx = sym.bodyStartLine - 1;
+    } else if (!isPython) {
+      headerEndIdx = findBodyHeaderEnd(lines, startLineIdx, endLineIdx, sym.kind === 'function' || sym.kind === 'method');
     } else {
       for (let i = startLineIdx; i <= Math.min(endLineIdx, startLineIdx + 8); i++) {
         if ((lines[i] ?? '').trimEnd().endsWith(':')) {
@@ -136,8 +133,8 @@ export async function getFoldedFile(
     }
 
     const lastLine = lines[range.end] ?? '';
-    const hasClosingBrace = !isPython && /^\s*\}/.test(lastLine);
-    const innerFoldedCount = hasClosingBrace ? Math.max(1, range.end - range.start - 1) : range.end - range.start;
+    const hasClosingDelimiter = !isPython && /^\s*(?:\}|\]|\)|`)/.test(lastLine);
+    const innerFoldedCount = hasClosingDelimiter ? Math.max(1, range.end - range.start - 1) : range.end - range.start;
     foldedLinesCount += innerFoldedCount;
 
     if (isPython) {
@@ -146,7 +143,7 @@ export async function getFoldedFile(
     } else {
       const indent = ' '.repeat((lines[range.start]?.search(/\S/) ?? 0) + 2);
       outputLines.push(`${indent}/* ... ${innerFoldedCount} lines folded */`);
-      if (hasClosingBrace) {
+      if (hasClosingDelimiter) {
         outputLines.push(lastLine);
       }
     }
@@ -166,6 +163,50 @@ export async function getFoldedFile(
     foldedLines: foldedLinesCount,
     content: outputLines.join('\n'),
   };
+}
+
+function findBodyHeaderEnd(lines: string[], startLineIdx: number, endLineIdx: number, isCallable: boolean): number {
+  const maxScan = Math.min(endLineIdx, startLineIdx + 16);
+  if (!isCallable) {
+    for (let i = startLineIdx; i <= maxScan; i++) {
+      if ((lines[i] ?? '').includes('{')) return i;
+    }
+    return startLineIdx;
+  }
+
+  let parenDepth = 0;
+  let seenParen = false;
+  let returnTypeBraceDepth = 0;
+  let sawColonAfterParen = false;
+
+  for (let i = startLineIdx; i <= maxScan; i++) {
+    const line = (lines[i] ?? '').replace(/\/\/.*$/, '');
+    for (let c = 0; c < line.length; c++) {
+      const ch = line[c]!;
+      if (ch === '(') {
+        parenDepth++;
+        seenParen = true;
+      } else if (ch === ')') {
+        if (parenDepth > 0) parenDepth--;
+      } else if (seenParen && parenDepth === 0) {
+        if (ch === ':' && returnTypeBraceDepth === 0) {
+          sawColonAfterParen = true;
+        } else if (ch === '{') {
+          if (sawColonAfterParen && returnTypeBraceDepth === 0) {
+            returnTypeBraceDepth = 1;
+            sawColonAfterParen = false;
+          } else if (returnTypeBraceDepth > 0) {
+            returnTypeBraceDepth++;
+          } else {
+            return i;
+          }
+        } else if (ch === '}' && returnTypeBraceDepth > 0) {
+          returnTypeBraceDepth--;
+        }
+      }
+    }
+  }
+  return startLineIdx;
 }
 
 function findBraceEnd(lines: string[], startLineIdx: number): number {

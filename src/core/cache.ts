@@ -15,6 +15,7 @@ import type {
 } from '../types/index.js';
 
 export const SCHEMA_VERSION = 3;
+export const PARSER_VERSION = '0.6.1';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -193,6 +194,31 @@ export class CacheManager {
     this.db.exec('PRAGMA foreign_keys=ON');
     this.initSchema();
     this.prepareStatements();
+
+    // Auto-invalidate stale AST cache entries when upgrading parser format across TokenDiet versions (preserves metrics)
+    try {
+      const storedParserVer = (this.stmts.getMeta.get('parser_version') as { value?: string } | undefined)?.value;
+      const indexedAt = (this.stmts.getMeta.get('indexed_at') as { value?: string } | undefined)?.value;
+      if (indexedAt && storedParserVer !== PARSER_VERSION) {
+        this.db.exec(`
+          DELETE FROM calls;
+          DELETE FROM exports;
+          DELETE FROM imports;
+          DELETE FROM symbols;
+          DELETE FROM routes;
+          DELETE FROM files;
+          DELETE FROM meta WHERE key IN ('indexed_at', 'routes_indexed_at');
+        `);
+        if (this.ftsAvailable) {
+          try { this.db.exec('DELETE FROM symbols_fts'); } catch {}
+        }
+      }
+      if (storedParserVer !== PARSER_VERSION) {
+        this.stmts.setMeta.run('parser_version', PARSER_VERSION);
+      }
+    } catch {
+      // Non-fatal
+    }
 
     // Persist root path & access timestamp for cache GC
     try {
@@ -965,6 +991,14 @@ export class CacheManager {
     try {
       const saved = Math.max(0, rawEquivalentTokens - returnedTokens);
       this.stmts.insertMetric.run(Date.now(), tool, returnedTokens, rawEquivalentTokens, saved);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  resetMetrics(): void {
+    try {
+      this.db.exec('DELETE FROM metrics');
     } catch {
       // Non-fatal
     }

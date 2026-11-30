@@ -10,8 +10,19 @@ import type { SearchPatternsOutput, StructuralPatternType, PatternMatch } from '
 export interface SearchPatternsOptions {
   pattern: StructuralPatternType;
   target?: string; // e.g., interface/base name for 'implements', symbol kind for 'exports_by_kind', prefix for 'routes'
+  includeTests?: boolean;
   limit?: number;
   offset?: number;
+}
+
+function isTestFilePath(filePath: string): boolean {
+  const norm = toPosix(filePath);
+  return norm.startsWith('test/') || norm.startsWith('tests/') || norm.startsWith('__tests__/') ||
+    /\/(?:tests?|__tests__|spec)\//.test(norm) ||
+    /\.(?:test|spec)\.(?:ts|tsx|js|jsx|py|go|rs|cs|rb)$/.test(norm) ||
+    /(?:^|\/)test_[^/]+\.py$/.test(norm) ||
+    /_test\.go$/.test(norm) ||
+    /Test\.(?:java|kt)$/.test(norm);
 }
 
 /** Structural codebase pattern search (TODOs, env vars, implements/extends, routes, exports by kind) */
@@ -21,7 +32,7 @@ export async function searchPatterns(
   options: SearchPatternsOptions,
 ): Promise<SearchPatternsOutput> {
   const projectRoot = resolveRoot(root);
-  const { pattern, target, limit = 50, offset = 0 } = options;
+  const { pattern, target, includeTests = false, limit = 50, offset = 0 } = options;
 
   await ensureFreshIndex(projectRoot, cache);
 
@@ -119,9 +130,10 @@ export async function searchPatterns(
     }
   }
 
-  // Deduplicate env_vars by file+line+match
+  // Deduplicate by file+line+match and exclude tests unless includeTests=true
   const seen = new Set<string>();
   const unique = matches.filter(m => {
+    if (!includeTests && isTestFilePath(m.file)) return false;
     const k = `${m.file}:${m.line}:${m.match}`;
     if (seen.has(k)) return false;
     seen.add(k);

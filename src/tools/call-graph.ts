@@ -39,39 +39,60 @@ export async function getCallGraph(
   const callees: CallGraphEdge[] = [];
 
   if ((direction === 'callers' || direction === 'both') && typeof (cache as any).getCallsByCallee === 'function') {
-    const rawCallers = cache.getCallsByCallee(shortName, limit * 2);
+    const rawCallers = cache.getCallsByCallee(shortName, limit * 4);
+    const groupedCallers = new Map<string, CallGraphEdge>();
     for (const c of rawCallers) {
-      callers.push({
-        callerFile: toPosix(c.callerFile),
-        callerSymbol: c.callerSymbol,
-        calleeName: c.calleeName,
-        calleeFile: relFile || undefined,
-        line: c.line,
-      });
+      const callerFile = toPosix(c.callerFile);
+      const key = `${callerFile}|${c.callerSymbol}|${c.calleeName}`;
+      const existing = groupedCallers.get(key);
+      if (existing) {
+        existing.count = (existing.count ?? 1) + 1;
+      } else {
+        groupedCallers.set(key, {
+          callerFile,
+          callerSymbol: c.callerSymbol,
+          calleeName: c.calleeName,
+          calleeFile: relFile || undefined,
+          line: c.line,
+          count: 1,
+        });
+      }
     }
+    callers.push(...groupedCallers.values());
   }
 
   if ((direction === 'callees' || direction === 'both') && typeof (cache as any).getCallsByCaller === 'function') {
-    const rawCallees = cache.getCallsByCaller(rawSym, relFile, limit * 2);
-    // Resolve callee target file via symbol table when unique
+    const rawCallees = cache.getCallsByCaller(rawSym, relFile, limit * 4);
+    // Resolve callee target file via symbol table when unique & deduplicate repeated calls
     const resolvedFileCache = new Map<string, string | undefined>();
+    const groupedCallees = new Map<string, CallGraphEdge>();
     for (const c of rawCallees) {
-      let calleeFile: string | undefined;
+      const callerFile = toPosix(c.callerFile);
+      const key = `${callerFile}|${c.callerSymbol}|${c.calleeName}`;
+      const existing = groupedCallees.get(key);
+      if (existing) {
+        existing.count = (existing.count ?? 1) + 1;
+        continue;
+      }
+
       if (!resolvedFileCache.has(c.calleeName)) {
-        const hits = cache.searchSymbols(c.calleeName, undefined, 5);
-        const exact = hits.find(h => h.name === c.calleeName);
+        const lookupName = c.calleeName.includes('.') ? c.calleeName.split('.')[0]! : c.calleeName;
+        const hits = cache.searchSymbols(lookupName, undefined, 5);
+        const exact = hits.find(h => h.name === c.calleeName) ?? (!c.calleeName.includes('.') ? undefined : hits.find(h => h.name === lookupName));
         resolvedFileCache.set(c.calleeName, exact ? toPosix(exact.file) : undefined);
       }
-      calleeFile = resolvedFileCache.get(c.calleeName);
+      const calleeFile = resolvedFileCache.get(c.calleeName);
 
-      callees.push({
-        callerFile: toPosix(c.callerFile),
+      groupedCallees.set(key, {
+        callerFile,
         callerSymbol: c.callerSymbol,
         calleeName: c.calleeName,
         calleeFile,
         line: c.line,
+        count: 1,
       });
     }
+    callees.push(...groupedCallees.values());
   }
 
   return {

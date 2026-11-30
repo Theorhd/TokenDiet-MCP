@@ -5,7 +5,7 @@ import type { InstallOptions, InstallResult, TargetAdapter, TargetStatus } from 
 import { getMcpServerConfig } from '../utils/command.js';
 import { mergeJsonFile, removeJsonKey } from '../utils/json-merge.js';
 import { getSkillContent, getRuleContent } from '../embedded-skill.js';
-import { ALL_TOOL_NAMES } from '../../server.js';
+import { ALL_TOOL_NAMES } from '../../core/manifest.js';
 
 export class AntigravityAdapter implements TargetAdapter {
   readonly name = 'antigravity';

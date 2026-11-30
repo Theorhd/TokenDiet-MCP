@@ -10,7 +10,7 @@ import type {
   ReExportInfo,
   CallInfo,
 } from '../types/index.js';
-import { firstDocSentence, ENV } from '../core/utils.js';
+import { firstDocSentence, truncate, ENV } from '../core/utils.js';
 
 export type SupportedTreeSitterLang =
   | 'typescript'
@@ -70,10 +70,22 @@ const EXTENSION_TO_LANG: Record<string, SupportedTreeSitterLang> = {
 const CALL_IGNORE_NAMES = new Set([
   'if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'typeof', 'instanceof',
   'console', 'log', 'warn', 'error', 'debug', 'info',
-  'push', 'pop', 'shift', 'unshift', 'slice', 'splice', 'map', 'filter', 'reduce', 'forEach', 'some', 'every', 'find', 'includes', 'indexOf', 'join', 'split', 'trim', 'replace', 'match', 'test', 'toLowerCase', 'toUpperCase', 'startsWith', 'endsWith',
-  'get', 'set', 'has', 'delete', 'add', 'clear', 'keys', 'values', 'entries', 'from', 'isArray', 'assign', 'stringify', 'parse',
-  'toString', 'valueOf', 'length', 'min', 'max', 'floor', 'ceil', 'round', 'abs',
+  'push', 'pop', 'shift', 'unshift', 'slice', 'splice', 'map', 'filter', 'reduce', 'forEach', 'some', 'every', 'find', 'findIndex', 'includes', 'indexOf', 'join', 'split', 'trim', 'trimStart', 'trimEnd', 'replace', 'replaceAll', 'match', 'test', 'toLowerCase', 'toUpperCase', 'startsWith', 'endsWith', 'substring', 'substr', 'charAt', 'charCodeAt', 'padStart', 'padEnd', 'repeat', 'sort', 'concat', 'flat', 'flatMap', 'reverse', 'fill',
+  'get', 'set', 'has', 'delete', 'add', 'clear', 'keys', 'values', 'entries', 'from', 'isArray', 'assign', 'stringify', 'parse', 'freeze', 'create', 'defineProperty', 'hasOwnProperty',
+  'toString', 'valueOf', 'toFixed', 'length', 'min', 'max', 'floor', 'ceil', 'round', 'abs', 'now',
+  'Number', 'String', 'Boolean', 'Object', 'Array', 'Set', 'Map', 'WeakMap', 'WeakSet', 'Promise', 'Date', 'Error', 'TypeError', 'RangeError', 'RegExp', 'Buffer', 'Symbol', 'BigInt', 'JSON', 'Math',
+  'resolve', 'reject', 'race', 'isFinite', 'isNaN', 'parseInt', 'parseFloat', 'encodeURIComponent', 'decodeURIComponent',
   'len', 'append', 'make', 'fmt', 'println', 'print', 'str', 'int', 'float', 'list', 'dict', 'range', 'enumerate', 'isinstance', 'super',
+]);
+
+/** Generic DB/IO verbs that are much clearer with their immediate receiver (e.g. `upsertFile.run`, `db.prepare`) */
+const GENERIC_RECEIVER_METHODS = new Set([
+  'run', 'all', 'exec', 'query', 'prepare', 'write', 'send', 'close',
+]);
+
+const BUILTIN_RECEIVERS = new Set([
+  'Promise', 'Object', 'Math', 'Array', 'JSON', 'console', 'Map', 'Set',
+  'Buffer', 'Date', 'RegExp', 'Number', 'String', 'Boolean', 'process',
 ]);
 
 export class TreeSitterManager {
@@ -421,15 +433,88 @@ export class TreeSitterManager {
     }
   }
 
-  private extractCleanSignature(node: Parser.SyntaxNode, lines: string[], isColonDelimited = false): string {
+  private extractExportPrefix(node: Parser.SyntaxNode, lines: string[]): string {
     const startRow = node.startPosition.row;
+    const before = (lines[startRow] ?? '').slice(0, node.startPosition.column).trim();
+    if (/^(?:export(?:\s+default)?(?:\s+declare)?|declare|pub(?:\([^)]*\))?)$/.test(before)) {
+      return before + ' ';
+    }
+    return '';
+  }
+
+  private extractCleanSignature(
+    node: Parser.SyntaxNode,
+    lines: string[],
+    isColonDelimited = false,
+    maxLen = 120,
+  ): string {
     const bodyNode = node.childForFieldName('body');
-    const endRow = bodyNode ? bodyNode.startPosition.row : Math.min(node.endPosition.row, startRow + 4);
-    const slice = lines.slice(startRow, Math.min(endRow + 1, startRow + 6)).join(' ');
-    const cleaned = isColonDelimited
-      ? slice.replace(/:\s*$/, '')
-      : slice.replace(/\{[\s\S]*$/, '');
-    return cleaned.replace(/\s+/g, ' ').trim().slice(0, 90);
+    const prefix = this.extractExportPrefix(node, lines);
+    let rawHeader: string;
+    if (bodyNode) {
+      const offset = Math.max(0, bodyNode.startIndex - node.startIndex);
+      rawHeader = prefix + node.text.slice(0, offset);
+    } else {
+      const startRow = node.startPosition.row;
+      const endRow = Math.min(node.endPosition.row, startRow + 4);
+      const slice = lines.slice(startRow, endRow + 1).join(' ');
+      rawHeader = slice.replace(/\{[\s\S]*$/, '');
+    }
+    const cleaned = isColonDelimited ? rawHeader.replace(/:\s*$/, '') : rawHeader;
+    return truncate(cleaned.replace(/\s+/g, ' ').trim(), maxLen);
+  }
+
+  /** Extract rich compact signatures for interfaces, type aliases, enums, structs, and traits */
+  private extractTypeSignature(node: Parser.SyntaxNode, lines: string[], maxLen = 150): string {
+    const prefix = this.extractExportPrefix(node, lines);
+    if (node.type === 'type_alias_declaration' || node.type === 'type_item') {
+      const compact = (prefix + node.text).replace(/\s+/g, ' ').trim();
+      return truncate(compact, maxLen);
+    }
+
+    const header = this.extractCleanSignature(node, lines, false, maxLen);
+    const bodyNode =
+      node.childForFieldName('body') ||
+      node.childForFieldName('type')?.childForFieldName('body') ||
+      node.children.find(
+        c =>
+          c.type === 'interface_body' ||
+          c.type === 'object_type' ||
+          c.type === 'enum_body' ||
+          c.type === 'field_declaration_list' ||
+          c.type === 'enum_variant_list' ||
+          c.type === 'declaration_list' ||
+          c.type === 'struct_type' ||
+          c.type === 'interface_type',
+      );
+    if (!bodyNode) return header;
+
+    const members: string[] = [];
+    const container =
+      bodyNode.children.find(c => c.type === 'field_declaration_list') ?? bodyNode;
+
+    for (const child of container.children) {
+      const ct = child.type;
+      if (ct === 'property_signature' || ct === 'method_signature' || ct === 'public_field_definition') {
+        const name = child.childForFieldName('name')?.text;
+        if (name) {
+          const opt = child.children.some(c => c.type === '?') ? '?' : '';
+          members.push(`${name}${opt}`);
+        }
+      } else if (ct === 'enum_assignment' || ct === 'enum_variant' || ct === 'field_declaration' || ct === 'method_spec') {
+        const name = child.childForFieldName('name')?.text;
+        if (name) members.push(name);
+      } else if (ct === 'property_identifier') {
+        members.push(child.text);
+      }
+    }
+
+    if (members.length === 0) return header;
+    const shown = members.slice(0, 8).join(', ');
+    const suffix = members.length > 8 ? ', …' : '';
+    const full = `${header} { ${shown}${suffix} }`;
+    if (full.length <= maxLen) return full;
+    return truncate(full, maxLen - 2) + ' }';
   }
 
   private extractCallsInSubtree(
@@ -474,9 +559,30 @@ export class TreeSitterManager {
               fnNode.childForFieldName('field') ||
               fnNode.childForFieldName('name') ||
               fnNode.children[fnNode.children.length - 1];
-            if (prop) callee = prop.text;
+            const propName = prop?.text ?? '';
+            if (propName && GENERIC_RECEIVER_METHODS.has(propName)) {
+              const obj = fnNode.childForFieldName('object') || fnNode.childForFieldName('value') || fnNode.children[0];
+              let receiver = '';
+              if (obj) {
+                const recProp = obj.childForFieldName('property') || obj.childForFieldName('field') || obj.childForFieldName('attribute');
+                receiver = recProp ? recProp.text : obj.text.split('.').pop()?.replace(/[^A-Za-z0-9_]/g, '') ?? '';
+              }
+              if (receiver && !BUILTIN_RECEIVERS.has(receiver) && receiver !== 'this' && receiver !== 'self' && /^[A-Za-z_]\w*$/.test(receiver)) {
+                callee = `${receiver}.${propName}`;
+              } else {
+                callee = '';
+              }
+            } else {
+              callee = propName;
+            }
           }
-          if (callee && /^[A-Za-z_]\w*$/.test(callee) && callee.length > 1 && !CALL_IGNORE_NAMES.has(callee)) {
+          if (
+            callee &&
+            /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(callee) &&
+            callee.length > 1 &&
+            !CALL_IGNORE_NAMES.has(callee) &&
+            !GENERIC_RECEIVER_METHODS.has(callee)
+          ) {
             calls.push({
               callerSymbol,
               calleeName: callee,
@@ -656,12 +762,14 @@ export class TreeSitterManager {
             const name = nameNode.text;
             const startLine = node.startPosition.row + 1;
             const endLine = node.endPosition.row + 1;
+            const body = node.childForFieldName('body');
             const doc = this.extractLeadingDoc(node, lines);
             const sym: SymbolInfo = {
               name,
               kind: 'function',
               line: startLine,
               endLine,
+              bodyStartLine: body ? body.startPosition.row + 1 : undefined,
               parentSymbol: parentClass || undefined,
               signature: this.extractCleanSignature(node, lines),
               doc,
@@ -669,7 +777,6 @@ export class TreeSitterManager {
             };
             symbols.push(sym);
             if (parentExported) exports.push({ ...sym, kind: 'function' });
-            const body = node.childForFieldName('body');
             if (body) this.extractCallsInSubtree(body, parentClass ? `${parentClass}.${name}` : name, calls);
           }
           return;
@@ -708,7 +815,7 @@ export class TreeSitterManager {
               kind: 'interface',
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
-              signature: this.extractCleanSignature(node, lines),
+              signature: this.extractTypeSignature(node, lines),
               doc: this.extractLeadingDoc(node, lines),
               exported: parentExported,
             };
@@ -721,13 +828,12 @@ export class TreeSitterManager {
         if (type === 'type_alias_declaration') {
           const nameNode = node.childForFieldName('name');
           if (nameNode) {
-            const sigLine = lines[node.startPosition.row] ?? '';
             const sym: SymbolInfo = {
               name: nameNode.text,
               kind: 'type',
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
-              signature: sigLine.trim().slice(0, 90),
+              signature: this.extractTypeSignature(node, lines),
               doc: this.extractLeadingDoc(node, lines),
               exported: parentExported,
             };
@@ -745,7 +851,7 @@ export class TreeSitterManager {
               kind: 'enum',
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
-              signature: this.extractCleanSignature(node, lines),
+              signature: this.extractTypeSignature(node, lines),
               doc: this.extractLeadingDoc(node, lines),
               exported: parentExported,
             };
@@ -757,20 +863,21 @@ export class TreeSitterManager {
 
         if (type === 'method_definition') {
           const nameNode = node.childForFieldName('name');
-          if (nameNode && nameNode.text !== 'constructor') {
+          if (nameNode) {
             const name = nameNode.text;
+            const body = node.childForFieldName('body');
             const sym: SymbolInfo = {
               name,
               kind: 'method',
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
+              bodyStartLine: body ? body.startPosition.row + 1 : undefined,
               parentSymbol: parentClass || undefined,
               signature: this.extractCleanSignature(node, lines),
               doc: this.extractLeadingDoc(node, lines),
               exported: false,
             };
             symbols.push(sym);
-            const body = node.childForFieldName('body');
             if (body) this.extractCallsInSubtree(body, parentClass ? `${parentClass}.${name}` : name, calls);
           }
           return;
@@ -796,15 +903,25 @@ export class TreeSitterManager {
                   const isFunction = valueNode?.type === 'arrow_function' || valueNode?.type === 'function_expression';
                   const startLine = declarator.startPosition.row + 1;
                   const endLine = declarator.endPosition.row + 1;
+                  const fnBody = isFunction ? valueNode?.childForFieldName('body') : null;
                   const sigLine = lines[startLine - 1] ?? '';
                   const doc = this.extractLeadingDoc(node, lines);
                   const kind = isFunction ? 'function' : 'const';
+                  let sig: string;
+                  if (isFunction && valueNode && fnBody) {
+                    const declPrefix = this.extractExportPrefix(node, lines);
+                    const declSlice = node.text.slice(0, Math.max(0, fnBody.startIndex - node.startIndex));
+                    sig = truncate((declPrefix + declSlice).replace(/\s+/g, ' ').trim(), 120);
+                  } else {
+                    sig = truncate(sigLine.trim(), 120);
+                  }
                   const sym: SymbolInfo = {
                     name,
                     kind,
                     line: startLine,
                     endLine,
-                    signature: sigLine.trim().replace(/\{.*$/, '').trim().slice(0, 90),
+                    bodyStartLine: fnBody ? fnBody.startPosition.row + 1 : undefined,
+                    signature: sig,
                     doc,
                     exported: parentExported,
                   };
@@ -969,7 +1086,7 @@ export class TreeSitterManager {
               kind,
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
-              signature: this.extractCleanSignature(node, lines),
+              signature: this.extractTypeSignature(node, lines),
               doc: this.extractLeadingDoc(node.parent?.type === 'type_declaration' ? node.parent : node, lines),
               exported: isExported,
             };
@@ -1066,7 +1183,7 @@ export class TreeSitterManager {
               kind,
               line: node.startPosition.row + 1,
               endLine: node.endPosition.row + 1,
-              signature: this.extractCleanSignature(node, lines),
+              signature: kind === 'const' ? this.extractCleanSignature(node, lines) : this.extractTypeSignature(node, lines),
               doc: this.extractLeadingDoc(node, lines),
               exported: isPub,
             };
@@ -1358,6 +1475,12 @@ export class TreeSitterManager {
     visit(rootNode);
   }
 
+  private isDecorativeBanner(commentText: string): boolean {
+    const trimmed = commentText.trim();
+    if (!trimmed) return true;
+    return /^[-─═=*#~_]{2,}/.test(trimmed) || /[-─═=*#~_]{4,}/.test(trimmed);
+  }
+
   private extractLeadingDoc(node: Parser.SyntaxNode, lines: string[]): string {
     const startLine = node.startPosition.row;
     if (startLine <= 0) return '';
@@ -1365,7 +1488,10 @@ export class TreeSitterManager {
 
     while (lineIdx >= 0) {
       const line = (lines[lineIdx] ?? '').trim();
-      if (!line) {
+      // Never cross blank lines (avoids capturing unrelated section divider banners)
+      if (!line) break;
+      // Skip decorators / attributes directly above declarations
+      if (line.startsWith('@') || line.startsWith('#[')) {
         lineIdx--;
         continue;
       }
@@ -1377,10 +1503,13 @@ export class TreeSitterManager {
           if (bLine.startsWith('/*')) break;
           lineIdx--;
         }
-        return firstDocSentence(blockDoc.replace(/\/\*+|\*+\/|\*/g, '').trim());
+        const cleaned = blockDoc.replace(/\/\*+|\*+\/|\*/g, '').trim();
+        if (this.isDecorativeBanner(cleaned)) return '';
+        return firstDocSentence(cleaned);
       }
       if (line.startsWith('//') || line.startsWith('#') || line.startsWith('///')) {
         const docLine = line.replace(/^\/\/\/|^\/\/|^#/, '').trim();
+        if (this.isDecorativeBanner(docLine)) return '';
         return firstDocSentence(docLine);
       }
       break;

@@ -6,10 +6,12 @@ import { CacheManager } from '../../src/core/cache.js';
 
 describe('CacheManager', () => {
   let tempCacheDir: string;
+  let prevCacheDir: string | undefined;
   let cache: CacheManager;
   const testRoot = '/test/project/mock';
 
   beforeEach(() => {
+    prevCacheDir = process.env.TOKENDIET_CACHE_DIR;
     tempCacheDir = mkdtempSync(join(tmpdir(), 'tokendiet-cache-test-'));
     process.env.TOKENDIET_CACHE_DIR = tempCacheDir;
     cache = new CacheManager(testRoot);
@@ -22,7 +24,8 @@ describe('CacheManager', () => {
     } catch {
       // Ignore cleanup error
     }
-    delete process.env.TOKENDIET_CACHE_DIR;
+    if (prevCacheDir === undefined) delete process.env.TOKENDIET_CACHE_DIR;
+    else process.env.TOKENDIET_CACHE_DIR = prevCacheDir;
   });
 
   it('initializes schema and prepares statements', () => {

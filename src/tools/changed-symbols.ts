@@ -28,6 +28,166 @@ function displaySymName(s: SymbolInfo): string {
   return s.parentSymbol ? `${s.parentSymbol}.${s.name}` : s.name;
 }
 
+/** Split a delimiter-separated list at nesting depth 0 (respecting (), {}, [], <>, quotes) */
+function splitTopLevel(input: string, sep: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        current += input[++i]!;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(' || ch === '{' || ch === '[' || ch === '<') depth++;
+    else if (ch === ')' || ch === '}' || ch === ']' || ch === '>') depth = Math.max(0, depth - 1);
+    else if (ch === sep && depth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function extractCallableParts(sig: string): { params: string[]; returnType: string } | null {
+  const openIdx = sig.indexOf('(');
+  if (openIdx === -1) return null;
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < sig.length; i++) {
+    const ch = sig[i]!;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) return null;
+  const paramStr = sig.slice(openIdx + 1, closeIdx).trim();
+  const params = paramStr ? splitTopLevel(paramStr, ',') : [];
+  const returnType = sig.slice(closeIdx + 1).replace(/\s+/g, ' ').trim();
+  return { params, returnType };
+}
+
+function isOptionalParam(param: string): boolean {
+  const trimmed = param.trim();
+  if (trimmed.startsWith('...')) return true;
+  // Check top-level `=` (default value) or `?` before `:`
+  let depth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === '(' || ch === '{' || ch === '[' || ch === '<') depth++;
+    else if (ch === ')' || ch === '}' || ch === ']' || ch === '>') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      if (ch === '=') return true;
+      if (ch === '?' && (i + 1 === trimmed.length || trimmed[i + 1] === ':' || trimmed[i + 1] === ' ')) return true;
+      if (ch === ':') {
+        // Keep scanning for top-level `=` default value after type annotation
+      }
+    }
+  }
+  return false;
+}
+
+function normalizeParamBase(param: string): string {
+  // Strip trailing default value and optional marker to compare core parameter compatibility
+  return param.replace(/\s*=\s*[\s\S]*$/, '').replace(/\?\s*:/, ':').replace(/\s+/g, ' ').trim();
+}
+
+/** Determine whether a signature change on an exported symbol is actually breaking */
+export function isBreakingSignatureChange(kind: SymbolInfo['kind'], oldSig: string, newSig: string): boolean {
+  const normOld = oldSig.replace(/\s+/g, ' ').trim();
+  const normNew = newSig.replace(/\s+/g, ' ').trim();
+  if (normOld === normNew) return false;
+
+  // Function / method: adding optional params or relaxing required -> optional is non-breaking
+  if (kind === 'function' || kind === 'method') {
+    const oldParts = extractCallableParts(normOld);
+    const newParts = extractCallableParts(normNew);
+    if (oldParts && newParts) {
+      if (oldParts.returnType && newParts.returnType && oldParts.returnType !== newParts.returnType) {
+        return true;
+      }
+      if (newParts.params.length < oldParts.params.length) {
+        return true;
+      }
+      for (let i = 0; i < oldParts.params.length; i++) {
+        const op = oldParts.params[i]!;
+        const np = newParts.params[i]!;
+        // Turning an optional param into a required param is breaking
+        if (isOptionalParam(op) && !isOptionalParam(np)) return true;
+        if (normalizeParamBase(op) !== normalizeParamBase(np)) return true;
+      }
+      // Every newly appended parameter must be optional/default/rest
+      for (let i = oldParts.params.length; i < newParts.params.length; i++) {
+        if (!isOptionalParam(newParts.params[i]!)) return true;
+      }
+      return false;
+    }
+  }
+
+  // Union type widening (e.g. 'a' | 'b' => 'a' | 'b' | 'c') is additive / non-breaking
+  if (kind === 'type' && !normOld.endsWith('…') && !normNew.endsWith('…')) {
+    const eqOld = normOld.indexOf('=');
+    const eqNew = normNew.indexOf('=');
+    if (eqOld !== -1 && eqNew !== -1) {
+      const rhsOld = normOld.slice(eqOld + 1).replace(/;$/, '').trim();
+      const rhsNew = normNew.slice(eqNew + 1).replace(/;$/, '').trim();
+      if (rhsOld.includes('|') && rhsNew.includes('|')) {
+        const oldMembers = new Set(splitTopLevel(rhsOld, '|').map(m => m.trim()));
+        const newMembers = new Set(splitTopLevel(rhsNew, '|').map(m => m.trim()));
+        if ([...oldMembers].every(m => newMembers.has(m))) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Interface / struct field summary: adding only optional fields `{ a, b }` => `{ a, b, c? }` is non-breaking
+  if ((kind === 'interface' || kind === 'struct') && !normOld.includes('…') && !normNew.includes('…')) {
+    const mOld = normOld.match(/\{([^}]+)\}\s*$/);
+    const mNew = normNew.match(/\{([^}]+)\}\s*$/);
+    if (mOld && mNew) {
+      const oldFields = mOld[1]!.split(',').map(f => f.trim()).filter(Boolean);
+      const newFields = mNew[1]!.split(',').map(f => f.trim()).filter(Boolean);
+      const newMap = new Map(newFields.map(f => [f.replace(/\?$/, ''), f.endsWith('?')]));
+      let compatible = true;
+      for (const ofield of oldFields) {
+        const key = ofield.replace(/\?$/, '');
+        const wasOpt = ofield.endsWith('?');
+        if (!newMap.has(key) || (wasOpt && !newMap.get(key))) {
+          compatible = false;
+          break;
+        }
+      }
+      if (compatible) {
+        const oldKeys = new Set(oldFields.map(f => f.replace(/\?$/, '')));
+        const addedRequired = newFields.some(f => !oldKeys.has(f.replace(/\?$/, '')) && !f.endsWith('?'));
+        if (!addedRequired) return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export async function getChangedSymbols(
   root: string | undefined,
   cache: CacheManager,
@@ -185,7 +345,7 @@ export async function getChangedSymbols(
               change: 'modified',
               beforeSignature: old.signature,
               afterSignature: sym.signature,
-              breaking: Boolean(old.exported),
+              breaking: Boolean(old.exported) && isBreakingSignatureChange(sym.kind, old.signature, sym.signature),
             });
           } else if (old.endLine && sym.endLine && old.endLine >= old.line && sym.endLine >= sym.line) {
             const oldBody = oldLines.slice(old.line - 1, old.endLine).join('\n');
